@@ -137,6 +137,10 @@ public sealed class OutputChannel : IWaveProvider
     double targetFrames, fillEma, pendingShift; bool primed;
     public double TargetMs { set { lock (gate) { double t = value / 1000.0 * srcRate; if (primed) pendingShift += t - targetFrames; targetFrames = t; } } get => targetFrames * 1000.0 / srcRate; }
     public double FillMs { get { lock (gate) return avail * 1000.0 / srcRate; } }
+    /// <summary>평균 버퍼 양이 목표에서 벗어난 정도(ms). 두 출력의 이 값 차이가 그대로 싱크 오차가 된다.</summary>
+    public double ErrMs { get { lock (gate) return primed ? (fillEma - targetFrames) * 1000.0 / srcRate : 0; } }
+    /// <summary>속도 보정의 세기(초당 비율). 시험용으로 바꿀 수 있다.</summary>
+    public static double Kp = 0.2;
     public double Adjust { get; private set; }
     public int Underruns { get; private set; }
     public int HardCorrections { get; private set; }
@@ -222,7 +226,7 @@ public sealed class OutputChannel : IWaveProvider
                 HardCorrections++; err = fillEma - targetFrames;
             }
             // 오차 5ms → 0.1% 속도 보정(귀로 구별되지 않는 수준). 최대 ±0.5%
-            double adj = Math.Clamp(err / srcRate * 0.2, -0.005, 0.005);
+            double adj = Math.Clamp(err / srcRate * Kp, -0.005, 0.005);
             Adjust = adj;
             double step = nominal * (1 + adj);
             for (int i = 0; i < frames; i++)

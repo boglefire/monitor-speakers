@@ -448,6 +448,88 @@ static class SelfTest
     }
 
     /// <summary>실제 CABLE 입력으로 엔진을 오래 돌려 끊김을 센다. 앱은 꺼 둔다. 인자: cap,out,buf 초. 결과 stability.txt.</summary>
+    /// <summary>두 출력의 상대 지연이 시간에 따라 얼마나 흔들리는지 잰다. --drift 초 [보정세기,보정세기,...]</summary>
+    public static int Drift(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "drift.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load(); int secs = int.Parse(args[1]);
+            var kps = args.Length > 2 ? args[2].Split(',').Select(double.Parse).ToArray() : new[] { 0.2 };
+            foreach (var kp in kps)
+            {
+                OutputChannel.Kp = kp;
+                using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+                eng.Start(); Thread.Sleep(3000);
+                var d = new List<double>(); var q = new List<double>();
+                for (int i = 0; i < secs * 10; i++)
+                {
+                    Thread.Sleep(100);
+                    if (i < 50) continue; // 처음 5초는 자리 잡는 시간
+                    d.Add(eng.Left.ErrMs - eng.Right.ErrMs);
+                    if (eng.Left.QueuedReady && eng.Right.QueuedReady) q.Add(eng.Left.QueuedMs - eng.Right.QueuedMs);
+                }
+                double mean = d.Average(), sd = Math.Sqrt(d.Average(x => (x - mean) * (x - mean)));
+                // 6초 구간 평균끼리의 차이: 자동 맞추기 한 회차(약 6초)들 사이에 생기는 차이를 흉내 냄
+                var blocks = d.Chunk(60).Select(b => b.Average()).ToList();
+                Log.Write($"보정 세기 {kp}: 버퍼 오차 차이(L-R) 평균 {mean:+0.000;-0.000} ms, 흔들림 {sd:0.000} ms, 6초 평균끼리 범위 {blocks.Max() - blocks.Min():0.000} ms, " +
+                          $"속도 보정 L {eng.Left.Adjust * 100:+0.0000;-0.0000}% R {eng.Right.Adjust * 100:+0.0000;-0.0000}%, 장치 대기 차이 {(q.Count > 0 ? q.Average() : double.NaN):0.000} ms, 끊김 {eng.Left.Underruns + eng.Right.Underruns}");
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>싱크 값을 바꾸지 않고 마이크 측정만 여러 번 해서, 회차 사이 차이가 측정 오차인지 실제로 움직이는 것인지 본다.</summary>
+    public static int Repeat(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "repeat.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load(); int n = int.Parse(args[1]);
+            var mic = AutoSync.DefaultMic()!;
+            using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+            eng.Start(); Thread.Sleep(5000);
+            for (int i = 1; i <= n; i++)
+            {
+                var r = AutoSync.Measure(eng, mic);
+                Log.Write($"{i}회: 차이 {r.DeltaMs:+0.000;-0.000} ms (회차 안 흔들림 {r.SpreadMs:0.000}, 잡음 대비 {r.Snr:0}배), 크기 {r.LevelDb:+0.00;-0.00} dB, 버퍼 오차 차이 {eng.Left.ErrMs - eng.Right.ErrMs:+0.000;-0.000} ms {r.Message}");
+                Thread.Sleep(800);
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>싱크 값을 바꾼 만큼 실제 소리가 움직이는지 마이크로 확인한다. --steps +0.5,-0.97,+0.19,...</summary>
+    public static int Steps(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "steps.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            var mic = AutoSync.DefaultMic()!;
+            using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+            eng.Start(); Thread.Sleep(6000);
+            AutoSync.Measure(eng, mic); // 첫 회는 버림(자리 잡는 중)
+            var prev = AutoSync.Measure(eng, mic);
+            Log.Write($"시작: 싱크 {s.SyncMs:+0.00;-0.00} ms, 측정 차이 {prev.DeltaMs:+0.000;-0.000} ms");
+            foreach (var st in args[1].Split(',').Select(double.Parse))
+            {
+                s.SyncMs = Math.Round(s.SyncMs + st, 2); eng.Apply(s); Thread.Sleep(800);
+                var r = AutoSync.Measure(eng, mic);
+                // 자동 맞추기는 '측정 차이'만큼 싱크를 더한다. 그래서 싱크를 st 바꾸면 측정 차이는 st만큼 줄어야 한다.
+                Log.Write($"싱크 {st:+0.00;-0.00} → {s.SyncMs:+0.00;-0.00} ms: 측정 차이 {prev.DeltaMs:+0.000;-0.000} → {r.DeltaMs:+0.000;-0.000} (기대 {prev.DeltaMs - st:+0.000;-0.000}, 어긋남 {r.DeltaMs - (prev.DeltaMs - st):+0.000;-0.000}) 흔들림 {r.SpreadMs:0.000} 잡음 대비 {r.Snr:0}배");
+                prev = r;
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
     public static int Stability(string[] args)
     {
         Log.FilePath = Path.Combine(AppContext.BaseDirectory, "stability.txt");

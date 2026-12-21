@@ -121,7 +121,10 @@ public static class AutoSync
     const double MinSnr = 150, MaxSpreadMs = 0.5, MaxLevelDb = 10;
 
     /// <summary>
-    /// 재고 → 적용하고 → 다시 재서 남은 차이를 확인한다(최대 3번).
+    /// 재고 → 적용하고 → 다시 재서 남은 차이를 확인한다(최대 4번).
+    /// 2026-12-22 시험: 측정 자체는 ±0.03ms로 반복되고 싱크 변경도 그만큼 정확히 반영되지만,
+    /// 두 모니터의 실제 지연 차이가 6초마다 0.04ms쯤씩 스스로 움직였다(장치 쪽, 이 앱의 버퍼는 ±0.02ms 안).
+    /// 그래서 0.05ms 안으로 들어오는 것을 목표로 한 번 더 재고, 그보다 더 정밀하게는 맞추지 않는다.
     /// 어느 회차든 실패·멈춤·믿을 수 없는 측정이면 맞추기 전 값으로 되돌린다.
     /// </summary>
     public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress, bool matchLevel = true, CancellationToken ct = default)
@@ -134,7 +137,7 @@ public static class AutoSync
             return (false, $"{why}\n맞추기 전 값으로 되돌렸습니다: 싱크 {Describe(before)}, 크기 {DescribeDb(beforeBal)}");
         }
         Result? last = null; bool verified = false;
-        for (int round = 1; round <= 3; round++)
+        for (int round = 1; round <= 4; round++)
         {
             progress($"측정 {round}회차...");
             Result r;
