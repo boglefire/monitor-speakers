@@ -14,6 +14,8 @@ public enum RouteMode
 }
 
 /// <summary>exe 옆 settings.json에 저장되는 설정.</summary>
+public sealed record SavedVolume(float Level, bool Mute);
+
 public sealed class Settings
 {
     public bool Enabled { get; set; } = true;
@@ -40,6 +42,11 @@ public sealed class Settings
     public float RightTrim => (float)Math.Pow(10, -Math.Max(0, -BalanceDb) / 20);
     /// <summary>가상 장치에서 받아 오는 단위(ms).</summary>
     public int CaptureMs { get; set; } = 10;
+    /// <summary>
+    /// 동작하는 동안 두 스피커의 Windows 볼륨을 100으로 두고, 원래 볼륨을 여기 적어 둔다(장치 ID → 0~1, 음소거).
+    /// 끌 때 되돌린다. 파일에 남기므로 프로그램이 갑자기 꺼져도 다음 종료 때 되돌린다.
+    /// </summary>
+    public Dictionary<string, SavedVolume> SpeakerVolumes { get; set; } = new();
 
     static string PathOf() => Path.Combine(AppContext.BaseDirectory, "settings.json");
     static readonly JsonSerializerOptions Opt = new() { WriteIndented = true, Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };

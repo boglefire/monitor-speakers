@@ -219,6 +219,7 @@ public sealed class TrayApp : ApplicationContext
             e.Start();
             engine = e;
             ourIds = [virtRender.ID, virtCap.ID, leftDev.ID, right.ID];
+            HoldSpeakerVolumes(leftDev, right);
 
             vol = virtRender.AudioEndpointVolume;
             softwareVolume = ((int)vol.HardwareSupport & 1) == 0;
@@ -239,8 +240,58 @@ public sealed class TrayApp : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// 동작 중에는 두 스피커의 Windows 볼륨을 100(음소거 해제)으로 둔다. 전체 볼륨은 가상 장치 볼륨으로 이 앱이 조절한다.
+    /// 그래야 꺼졌을 때 쓰려고 낮춰 둔 스피커 볼륨이 이 앱의 소리까지 줄이지 않는다.
+    /// </summary>
+    void HoldSpeakerVolumes(params MMDevice[] speakers)
+    {
+        try
+        {
+            bool changed = false;
+            var keep = speakers.Select(d => d.ID).ToHashSet();
+            foreach (var id in s.SpeakerVolumes.Keys.Where(k => !keep.Contains(k)).ToList())
+            { RestoreVolume(id); changed = true; }      // 더 이상 쓰지 않는 스피커는 바로 되돌림
+            foreach (var d in speakers)
+            {
+                var v = d.AudioEndpointVolume;
+                if (!s.SpeakerVolumes.ContainsKey(d.ID))
+                {
+                    s.SpeakerVolumes[d.ID] = new SavedVolume(v.MasterVolumeLevelScalar, v.Mute);
+                    Log.Write($"speaker volume saved: {d.FriendlyName} {v.MasterVolumeLevelScalar * 100:0}{(v.Mute ? " muted" : "")}");
+                    changed = true;
+                }
+                if (v.MasterVolumeLevelScalar < 0.999f) v.MasterVolumeLevelScalar = 1f;
+                if (v.Mute) v.Mute = false;
+            }
+            if (changed) s.Save();
+        }
+        catch (Exception ex) { Log.Write("hold volume failed: " + ex.Message); }
+    }
+
+    void RestoreVolume(string id)
+    {
+        if (!s.SpeakerVolumes.Remove(id, out var saved)) return;
+        try
+        {
+            var d = Devices.List(DataFlow.Render).FirstOrDefault(x => x.ID == id);
+            if (d == null) return;
+            var v = d.AudioEndpointVolume;
+            // 동작 중에 사용자가 그 스피커 볼륨을 직접 바꿨다면 그 값을 존중한다.
+            if (v.MasterVolumeLevelScalar >= 0.999f) v.MasterVolumeLevelScalar = saved.Level;
+            if (!v.Mute) v.Mute = saved.Mute;
+            Log.Write($"speaker volume restored: {d.FriendlyName} {v.MasterVolumeLevelScalar * 100:0}{(v.Mute ? " muted" : "")}");
+        }
+        catch (Exception ex) { Log.Write("restore volume failed: " + ex.Message); }
+    }
+
     void RestoreDefault()
     {
+        if (s.SpeakerVolumes.Count > 0)
+        {
+            foreach (var id in s.SpeakerVolumes.Keys.ToList()) RestoreVolume(id);
+            s.Save();
+        }
         try
         {
             var l = Devices.Find(DataFlow.Render, s.LeftName);
