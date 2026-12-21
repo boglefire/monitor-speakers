@@ -133,7 +133,7 @@ public static class AutoSync
             Log.Write("autosync reverted: " + why.Replace("\n", " "));
             return (false, $"{why}\n맞추기 전 값으로 되돌렸습니다: 싱크 {Describe(before)}, 크기 {DescribeDb(beforeBal)}");
         }
-        Result? last = null;
+        Result? last = null; bool verified = false;
         for (int round = 1; round <= 3; round++)
         {
             progress($"측정 {round}회차...");
@@ -148,14 +148,16 @@ public static class AutoSync
                 return Revert($"{(r.LevelDb < 0 ? "왼쪽" : "오른쪽")} 스피커가 마이크에 {Math.Abs(r.LevelDb):0.0} dB나 작게 들립니다. 마이크가 한쪽으로 치우쳤거나, 그 스피커 자체의 볼륨이 낮은지 확인해 주세요.");
             last = r;
             bool levelOk = !matchLevel || Math.Abs(r.LevelDb) < 0.3;
-            if (Math.Abs(r.DeltaMs) < 0.05 && levelOk) break;
+            if (Math.Abs(r.DeltaMs) < 0.05 && levelOk) { verified = true; break; }
             s.SyncMs = Math.Round(Math.Clamp(s.SyncMs + r.DeltaMs, -200, 200), 2);
             if (!levelOk) s.BalanceDb = Math.Round(Math.Clamp(s.BalanceDb + r.LevelDb, -12, 12), 1);
             apply();
             if (ct.WaitHandle.WaitOne(800)) return Revert("멈췄습니다.");
         }
-        var msg = $"싱크 {Describe(before)} → {Describe(s.SyncMs)} (남은 차이 {Math.Abs(last!.DeltaMs):0.00} ms)";
-        if (matchLevel) msg += $"\n크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} (남은 차이 {Math.Abs(last.LevelDb):0.0} dB)";
+        // verified: 마지막 측정이 이미 기준 안이라 그대로 둠. 아니면 마지막 측정 차이를 반영했고 그 뒤로는 다시 재지 않음.
+        string tail = verified ? "남은 차이" : "마지막 측정 차이를 반영";
+        var msg = $"싱크 {Describe(before)} → {Describe(s.SyncMs)} ({tail} {Math.Abs(last!.DeltaMs):0.00} ms)";
+        if (matchLevel) msg += $"\n크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} ({tail} {Math.Abs(last.LevelDb):0.0} dB)";
         return (true, "완료: " + msg);
     }
 
