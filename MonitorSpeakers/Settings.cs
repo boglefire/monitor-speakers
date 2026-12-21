@@ -2,11 +2,14 @@ using System.Text.Json;
 
 namespace MonitorSpeakers;
 
+/// <summary>설정에서 고르는 장치 자리.</summary>
+public enum DeviceSlot { Left, Right, VirtualRender, VirtualCapture }
+
 public enum RouteMode
 {
-    /// <summary>왼쪽 모니터는 왼쪽 소리, 오른쪽 모니터는 오른쪽 소리.</summary>
+    /// <summary>왼쪽 스피커는 왼쪽 소리, 오른쪽 스피커는 오른쪽 소리.</summary>
     WideStereo,
-    /// <summary>두 모니터가 같은 스테레오 소리.</summary>
+    /// <summary>두 스피커가 같은 스테레오 소리.</summary>
     Same,
 }
 
@@ -20,17 +23,18 @@ public sealed class Settings
     public string VirtualRenderName { get; set; } = "CABLE Input";
     /// <summary>같은 가상 장치의 녹음 쪽.</summary>
     public string VirtualCaptureName { get; set; } = "CABLE Output";
-    public string LeftName { get; set; } = "LG HDR 4K 왼쪽";
-    public string RightName { get; set; } = "LG HDR 4K 오른쪽";
+    /// <summary>왼쪽·오른쪽 스피커로 쓸 재생 장치 이름. 처음에는 비어 있고 설정 창에서 고른다.</summary>
+    public string LeftName { get; set; } = "";
+    public string RightName { get; set; } = "";
 
-    /// <summary>+면 왼쪽 모니터를 늦추고, -면 오른쪽 모니터를 늦춘다(ms).</summary>
+    /// <summary>+면 왼쪽 스피커를 늦추고, -면 오른쪽 스피커를 늦춘다(ms).</summary>
     public double SyncMs { get; set; } = 0;
 
     /// <summary>기본 버퍼(ms). 끊김이 있으면 올린다.</summary>
     public double BufferMs { get; set; } = 25;
-    /// <summary>모니터 출력 버퍼(ms). 작을수록 지연이 줄고 끊길 위험이 커진다.</summary>
+    /// <summary>스피커 출력 버퍼(ms). 작을수록 지연이 줄고 끊길 위험이 커진다.</summary>
     public int OutputLatencyMs { get; set; } = 20;
-    /// <summary>소리 크기 균형(dB). &gt;0 이면 왼쪽 모니터를 그만큼 줄이고, &lt;0 이면 오른쪽을 줄인다.</summary>
+    /// <summary>소리 크기 균형(dB). &gt;0 이면 왼쪽 스피커를 그만큼 줄이고, &lt;0 이면 오른쪽을 줄인다.</summary>
     public double BalanceDb { get; set; } = 0;
     public float LeftTrim => (float)Math.Pow(10, -Math.Max(0, BalanceDb) / 20);
     public float RightTrim => (float)Math.Pow(10, -Math.Max(0, -BalanceDb) / 20);

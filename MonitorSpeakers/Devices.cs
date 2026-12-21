@@ -21,6 +21,11 @@ public static class Devices
             ?? all.FirstOrDefault(d => d.FriendlyName.Contains(name, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>장치 이름이 저장된 이름과 맞는지(정확히 같거나 저장된 이름으로 시작). Find와 같은 규칙의 앞 두 단계.</summary>
+    public static bool NameMatches(string deviceName, string saved) =>
+        !string.IsNullOrWhiteSpace(saved) &&
+        (deviceName.Equals(saved, StringComparison.OrdinalIgnoreCase) || deviceName.StartsWith(saved, StringComparison.OrdinalIgnoreCase));
+
     public static string? DefaultRenderId()
     {
         using var en = new MMDeviceEnumerator();

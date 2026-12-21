@@ -92,7 +92,7 @@ public static class AutoSync
         peaks.Sort();
         double snr = peaks.Count > 0 ? peaks.Min(p => c[p]) / floor : 0;
         if (peaks.Count < Pairs * 2)
-            return new(false, 0, 0, 0, snr, $"마이크에 시험음이 충분히 들리지 않았습니다 ({peaks.Count}/{Pairs * 2}). 마이크가 모니터 쪽을 향하게 하고, 볼륨을 올려 다시 해 보세요.");
+            return new(false, 0, 0, 0, snr, $"마이크에 시험음이 충분히 들리지 않았습니다 ({peaks.Count}/{Pairs * 2}). 마이크가 스피커 쪽을 향하게 하고, 볼륨을 올려 다시 해 보세요.");
 
         // 봉우리 꼭짓점을 포물선으로 보간해 샘플 이하 위치를 구한다
         double Fine(int i) => i <= 0 || i >= len - 1 ? i : i + 0.5 * (c[i - 1] - c[i + 1]) / (c[i - 1] - 2 * c[i] + c[i + 1]);

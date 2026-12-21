@@ -45,7 +45,7 @@ public sealed class TrayApp : ApplicationContext
         tick.Start();
         AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreDefault();
         Application.ApplicationExit += (_, _) => { if (s.Enabled) { /* 종료 메뉴에서 처리 */ } };
-        // 끄기·재부팅·로그아웃 때 기본 장치를 왼쪽 모니터로 돌려 둔다.
+        // 끄기·재부팅·로그아웃 때 기본 장치를 왼쪽 스피커로 돌려 둔다.
         // 다음 부팅 때 이 앱이 뜨기 전(시작 프로그램은 1~2분 늦게 뜰 수 있음)에도 소리가 끊기지 않게 하려는 것.
         Microsoft.Win32.SystemEvents.SessionEnding += (_, e) => { ending = true; Log.Write($"session ending ({e.Reason})"); StopEngine(); RestoreDefault(); };
         Log.Write("app started");
@@ -59,45 +59,70 @@ public sealed class TrayApp : ApplicationContext
         m.Items.Add(new ToolStripMenuItem(status) { Enabled = false });
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(new ToolStripMenuItem("켜기", null, (_, _) => SetEnabled(!s.Enabled)) { Checked = s.Enabled });
-        m.Items.Add(new ToolStripMenuItem("넓은 스테레오 (왼쪽 모니터=왼쪽 소리)", null, (_, _) => SetMode(RouteMode.WideStereo)) { Checked = s.Mode == RouteMode.WideStereo });
-        m.Items.Add(new ToolStripMenuItem("두 모니터 같은 소리", null, (_, _) => SetMode(RouteMode.Same)) { Checked = s.Mode == RouteMode.Same });
+        m.Items.Add(new ToolStripMenuItem("넓은 스테레오 (왼쪽 스피커=왼쪽 소리)", null, (_, _) => SetMode(RouteMode.WideStereo)) { Checked = s.Mode == RouteMode.WideStereo });
+        m.Items.Add(new ToolStripMenuItem("두 스피커 같은 소리", null, (_, _) => SetMode(RouteMode.Same)) { Checked = s.Mode == RouteMode.Same });
         m.Items.Add(new ToolStripMenuItem("설정·싱크 맞추기...", null, (_, _) => ShowSync()) { Font = new Font(m.Font, FontStyle.Bold) });
         m.Items.Add(new ToolStripSeparator());
         var dev = new ToolStripMenuItem("장치");
-        dev.DropDownItems.Add(DeviceMenu("왼쪽 모니터", DataFlow.Render, () => s.LeftName, v => s.LeftName = v));
-        dev.DropDownItems.Add(DeviceMenu("오른쪽 모니터", DataFlow.Render, () => s.RightName, v => s.RightName = v));
-        dev.DropDownItems.Add(new ToolStripMenuItem("왼쪽/오른쪽 바꾸기", null, (_, _) => { (s.LeftName, s.RightName) = (s.RightName, s.LeftName); s.Save(); Restart(); }));
+        dev.DropDownItems.Add(DeviceMenu("왼쪽 스피커", DataFlow.Render, DeviceSlot.Left));
+        dev.DropDownItems.Add(DeviceMenu("오른쪽 스피커", DataFlow.Render, DeviceSlot.Right));
+        dev.DropDownItems.Add(new ToolStripMenuItem("왼쪽/오른쪽 바꾸기", null, (_, _) => SwapSides()));
         dev.DropDownItems.Add(new ToolStripSeparator());
-        dev.DropDownItems.Add(DeviceMenu("가상 장치 (재생)", DataFlow.Render, () => s.VirtualRenderName, v => s.VirtualRenderName = v));
-        dev.DropDownItems.Add(DeviceMenu("가상 장치 (녹음)", DataFlow.Capture, () => s.VirtualCaptureName, v => s.VirtualCaptureName = v));
+        dev.DropDownItems.Add(DeviceMenu("가상 장치 (재생)", DataFlow.Render, DeviceSlot.VirtualRender));
+        dev.DropDownItems.Add(DeviceMenu("가상 장치 (녹음)", DataFlow.Capture, DeviceSlot.VirtualCapture));
         m.Items.Add(dev);
         m.Items.Add(new ToolStripMenuItem("Windows 시작 시 자동 실행", null, (_, _) => SetAutostart(!IsAutostart())) { Checked = IsAutostart() });
         m.Items.Add(new ToolStripMenuItem("기록 파일 열기", null, (_, _) => { try { Process.Start(new ProcessStartInfo(Log.FilePath) { UseShellExecute = true }); } catch { } }));
         m.Items.Add(new ToolStripSeparator());
-        m.Items.Add(new ToolStripMenuItem("종료 (소리를 왼쪽 모니터로 되돌림)", null, (_, _) => Quit()));
+        m.Items.Add(new ToolStripMenuItem("종료 (소리를 왼쪽 스피커로 되돌림)", null, (_, _) => Quit()));
     }
 
-    ToolStripMenuItem DeviceMenu(string title, DataFlow flow, Func<string> get, Action<string> set)
+    ToolStripMenuItem DeviceMenu(string title, DataFlow flow, DeviceSlot slot)
     {
-        var item = new ToolStripMenuItem($"{title}: {get()}");
+        var cur = DeviceName(slot);
+        var item = new ToolStripMenuItem($"{title}: {(cur == "" ? "(고르지 않음)" : cur)}");
         try
         {
             foreach (var d in Devices.List(flow))
             {
                 var name = d.FriendlyName;
-                item.DropDownItems.Add(new ToolStripMenuItem(name, null, (_, _) => { set(name); s.Save(); Restart(); })
-                { Checked = name.Equals(get(), StringComparison.OrdinalIgnoreCase) || name.StartsWith(get(), StringComparison.OrdinalIgnoreCase) });
+                item.DropDownItems.Add(new ToolStripMenuItem(name, null, (_, _) => SetDevice(slot, name)) { Checked = Devices.NameMatches(name, cur) });
             }
         }
         catch { }
         return item;
     }
 
+    public string DeviceName(DeviceSlot slot) => slot switch
+    {
+        DeviceSlot.Left => s.LeftName,
+        DeviceSlot.Right => s.RightName,
+        DeviceSlot.VirtualRender => s.VirtualRenderName,
+        _ => s.VirtualCaptureName,
+    };
+
+    /// <summary>장치를 바꾸고 엔진을 새 장치로 다시 시작한다. 바꾸기 전에 기본 장치를 옛 왼쪽 스피커로 돌려 두지 않는다(곧 다시 가상 장치로 잡힘).</summary>
+    public void SetDevice(DeviceSlot slot, string name)
+    {
+        switch (slot)
+        {
+            case DeviceSlot.Left: s.LeftName = name; break;
+            case DeviceSlot.Right: s.RightName = name; break;
+            case DeviceSlot.VirtualRender: s.VirtualRenderName = name; break;
+            default: s.VirtualCaptureName = name; break;
+        }
+        s.Save();
+        Log.Write($"device {slot} -> {name}");
+        Restart();
+    }
+
+    public void SwapSides() { (s.LeftName, s.RightName) = (s.RightName, s.LeftName); s.Save(); Restart(); }
+
     void SetEnabled(bool on)
     {
         s.Enabled = on; s.Save();
         if (on) Restart();
-        else { StopEngine(); RestoreDefault(); SetStatus("꺼짐 (소리는 왼쪽 모니터로)"); }
+        else { StopEngine(); RestoreDefault(); SetStatus("꺼짐 (소리는 왼쪽 스피커로)"); }
     }
 
     public void SetMode(RouteMode mode) { s.Mode = mode; s.Save(); engine?.Apply(s); }
@@ -109,7 +134,7 @@ public sealed class TrayApp : ApplicationContext
     /// <summary>(상태 1=동작 0=꺼짐 -1=문제, 제목, 설명)</summary>
     public (int, string, string) StatusInfo()
     {
-        if (!s.Enabled) return (0, "꺼짐", "소리는 왼쪽 모니터에서만 납니다. 트레이 메뉴의 '켜기'로 다시 켤 수 있습니다.");
+        if (!s.Enabled) return (0, "꺼짐", "소리는 왼쪽 스피커에서만 납니다. 트레이 메뉴의 '켜기'로 다시 켤 수 있습니다.");
         if (engine != null) return (1, "동작 중", $"{s.LeftName}  +  {s.RightName}");
         return (-1, "연결 안 됨", status);
     }
@@ -153,7 +178,14 @@ public sealed class TrayApp : ApplicationContext
             leftDev = Devices.Find(DataFlow.Render, s.LeftName);
             var right = Devices.Find(DataFlow.Render, s.RightName);
             if (virtRender == null || virtCap == null) { SetStatus($"가상 장치({s.VirtualRenderName}) 없음 · VB-CABLE 설치 필요"); return; }
-            if (leftDev == null || right == null) { SetStatus("모니터 장치를 찾지 못함 (꺼져 있음?)"); return; }
+            if (string.IsNullOrWhiteSpace(s.LeftName) || string.IsNullOrWhiteSpace(s.RightName)) { SetStatus("왼쪽·오른쪽 스피커를 설정 창에서 고르세요"); if (!askedForDevices) { askedForDevices = true; ShowSync(); } return; }
+            if (leftDev == null || right == null)
+            {
+                SetStatus($"{(leftDev == null ? "왼쪽" : "오른쪽")} 스피커({(leftDev == null ? s.LeftName : s.RightName)})를 찾지 못함 (꺼져 있음?)");
+                return;
+            }
+            if (leftDev.ID == right.ID) { SetStatus("왼쪽과 오른쪽에 같은 장치가 골라져 있음"); return; }
+            if (leftDev.ID == virtRender.ID || right.ID == virtRender.ID) { SetStatus("스피커로 가상 장치를 고를 수 없음"); return; }
 
             var e = new Engine(new CaptureSource(virtCap, s.CaptureMs), leftDev, right, s);
             e.Start();
@@ -195,6 +227,7 @@ public sealed class TrayApp : ApplicationContext
     }
 
     bool ending;
+    bool askedForDevices;
     void OnTick()
     {
         if (!s.Enabled || ending) return;
