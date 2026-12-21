@@ -28,6 +28,14 @@ public sealed class Settings
 
     /// <summary>기본 버퍼(ms). 끊김이 있으면 올린다.</summary>
     public double BufferMs { get; set; } = 25;
+    /// <summary>모니터 출력 버퍼(ms). 작을수록 지연이 줄고 끊길 위험이 커진다.</summary>
+    public int OutputLatencyMs { get; set; } = 20;
+    /// <summary>소리 크기 균형(dB). &gt;0 이면 왼쪽 모니터를 그만큼 줄이고, &lt;0 이면 오른쪽을 줄인다.</summary>
+    public double BalanceDb { get; set; } = 0;
+    public float LeftTrim => (float)Math.Pow(10, -Math.Max(0, BalanceDb) / 20);
+    public float RightTrim => (float)Math.Pow(10, -Math.Max(0, -BalanceDb) / 20);
+    /// <summary>가상 장치에서 받아 오는 단위(ms).</summary>
+    public int CaptureMs { get; set; } = 10;
 
     static string PathOf() => Path.Combine(AppContext.BaseDirectory, "settings.json");
     static readonly JsonSerializerOptions Opt = new() { WriteIndented = true, Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };

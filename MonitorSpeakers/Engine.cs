@@ -26,9 +26,9 @@ public sealed class CaptureSource : ISource
     public event Action<float[], int>? Frames;
     public event Action<Exception?>? Stopped;
 
-    public CaptureSource(MMDevice dev)
+    public CaptureSource(MMDevice dev, int ms = 10)
     {
-        cap = new WasapiCapture(dev, true, 10);
+        cap = new WasapiCapture(dev, true, ms);
         fmt = cap.WaveFormat;
         isFloat = fmt.Encoding == WaveFormatEncoding.IeeeFloat ||
                   (fmt is WaveFormatExtensible ext && ext.SubFormat == new Guid("00000003-0000-0010-8000-00aa00389b71"));
@@ -140,6 +140,11 @@ public sealed class OutputChannel : IWaveProvider
     public double Adjust { get; private set; }
     public int Underruns { get; private set; }
     public int HardCorrections { get; private set; }
+    /// <summary>Windows 출력 버퍼에 쌓여 아직 재생되지 않은 양(ms). 시작할 때마다 달라져 싱크를 흔들므로 재서 보정한다.</summary>
+    public Func<long>? PositionBytes;
+    long bytesOut; double qEma; int qN;
+    public double QueuedMs => qEma;
+    public bool QueuedReady => qN > 150;
 
     public OutputChannel(string name, int srcRate, int outRate, int outChannels)
     {
@@ -166,6 +171,20 @@ public sealed class OutputChannel : IWaveProvider
 
     public int Read(Span<byte> buffer)
     {
+        if (PositionBytes != null)
+        {
+            try
+            {
+                long pos = PositionBytes();
+                if (pos >= 0 && bytesOut > 0)
+                {
+                    double q = (bytesOut - pos) / (double)WaveFormat.BlockAlign / WaveFormat.SampleRate * 1000;
+                    qEma = qN == 0 ? q : qEma + (q - qEma) * 0.02; qN++;
+                }
+            }
+            catch { }
+        }
+        bytesOut += buffer.Length;
         var outF = MemoryMarshal.Cast<byte, float>(buffer);
         int frames = outF.Length / outCh;
         double nominal = (double)srcRate / WaveFormat.SampleRate;
@@ -249,8 +268,8 @@ public sealed class Engine : IDisposable
     public Engine(ISource source, MMDevice left, MMDevice right, Settings s)
     {
         Source = source;
-        Left = Make(left, source.Rate, out outL);
-        Right = Make(right, source.Rate, out outR);
+        Left = Make(left, source.Rate, s.OutputLatencyMs, out outL);
+        Right = Make(right, source.Rate, s.OutputLatencyMs, out outR);
         Apply(s);
         source.Frames += OnFrames;
         source.Stopped += ex => { if (ex != null) Fail("입력 장치 멈춤: " + ex.Message); };
@@ -258,12 +277,13 @@ public sealed class Engine : IDisposable
         outR.PlaybackStopped += (_, e) => { if (e.Exception != null) Fail("오른쪽 출력 멈춤: " + e.Exception.Message); };
     }
 
-    static OutputChannel Make(MMDevice dev, int srcRate, out WasapiOut w)
+    static OutputChannel Make(MMDevice dev, int srcRate, int latMs, out WasapiOut w)
     {
         var mix = dev.AudioClient.MixFormat;
         var ch = new OutputChannel(dev.FriendlyName, srcRate, mix.SampleRate, mix.Channels);
-        w = new WasapiOut(dev, AudioClientShareMode.Shared, true, 20);
+        w = new WasapiOut(dev, AudioClientShareMode.Shared, true, latMs);
         w.Init(ch);
+        var wo = w; ch.PositionBytes = () => wo.GetPosition();
         Log.Write($"output '{dev.FriendlyName}' {mix.SampleRate}Hz {mix.Channels}ch");
         return ch;
     }
@@ -282,8 +302,26 @@ public sealed class Engine : IDisposable
             Left.Map = (l, r) => (l, r);
             Right.Map = (l, r) => (l, r);
         }
-        Left.TargetMs = s.BufferMs + Math.Max(0, s.SyncMs);
-        Right.TargetMs = s.BufferMs + Math.Max(0, -s.SyncMs);
+        last = s;
+        Left.TargetMs = s.BufferMs + Math.Max(0, s.SyncMs) + CompL;
+        Right.TargetMs = s.BufferMs + Math.Max(0, -s.SyncMs) + CompR;
+    }
+
+    Settings? last;
+    public bool CompensationEnabled = false; // 시험 결과(재시작 5회) 보정 없이도 ±0.1ms로 안정, 보정은 오히려 흔들림을 키워 꺼 둠
+    /// <summary>두 출력의 Windows 버퍼 차이를 메우는 추가 지연(ms).</summary>
+    public double CompL { get; private set; }
+    public double CompR { get; private set; }
+    /// <summary>두 출력의 버퍼 차이를 재서 링 버퍼 목표에 반영한다. 주기적으로 불러도 된다(0.1ms 넘게 바뀔 때만 적용).</summary>
+    public void Compensate()
+    {
+        if (!CompensationEnabled || last == null || !Left.QueuedReady || !Right.QueuedReady) return;
+        double ql = Left.QueuedMs, qr = Right.QueuedMs, m = Math.Max(ql, qr);
+        double cl = m - ql, cr = m - qr;
+        if (Math.Abs(cl - CompL) < 0.1 && Math.Abs(cr - CompR) < 0.1) return;
+        CompL = cl; CompR = cr;
+        Log.Write($"output buffer compensation: queued L {ql:0.00} R {qr:0.00} ms -> extra L {cl:0.00} R {cr:0.00} ms");
+        Apply(last);
     }
 
     void OnFrames(float[] b, int n)

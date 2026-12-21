@@ -6,7 +6,9 @@ namespace MonitorSpeakers;
 public sealed class SyncForm : Form
 {
     readonly TrayApp app;
-    readonly Label statusDot, statusText, statusSub, syncBig, autoMsg, stats;
+    readonly Label statusDot, statusText, statusSub, syncBig, balBig, autoMsg, stats;
+    readonly TrackBar balBar;
+    readonly NumericUpDown balNum;
     readonly RadioButton wide, same;
     readonly TrackBar bar;
     readonly NumericUpDown num;
@@ -73,21 +75,43 @@ public sealed class SyncForm : Form
         fine.Controls.Add(StepButton("−1", -1)); fine.Controls.Add(StepButton("−0.1", -0.1));
         fine.Controls.Add(num); fine.Controls.Add(new Label { Text = "ms", AutoSize = true, Margin = new Padding(0, 8, 6, 0) });
         fine.Controls.Add(StepButton("+0.1", 0.1)); fine.Controls.Add(StepButton("+1", 1));
+        fine.Controls.Add(ZeroButton(() => SetSync(0)));
         fine.Anchor = AnchorStyles.None;
         root.Controls.Add(fine);
 
-        autoBtn = new Button { Text = "마이크로 자동 맞추기", AutoSize = true, Padding = new Padding(10, 4, 10, 4), BackColor = Accent, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 8, 8, 0) };
+        // ── 소리 크기
+        root.Controls.Add(Header("소리 크기 (두 모니터가 같은 크기로 들리게)"));
+        balBig = new Label { AutoSize = false, Dock = DockStyle.Fill, Height = 34, TextAlign = ContentAlignment.MiddleCenter, Font = new Font(Font.FontFamily, 14f, FontStyle.Bold), ForeColor = Accent, Margin = new Padding(0, 4, 0, 0) };
+        root.Controls.Add(balBig);
+        balBar = new TrackBar { Minimum = -120, Maximum = 120, TickFrequency = 10, SmallChange = 1, LargeChange = 10, Dock = DockStyle.Fill, AutoSize = true };
+        balBar.ValueChanged += (_, _) => { if (!updating) SetBalance(balBar.Value / 10.0); };
+        root.Controls.Add(balBar);
+        var bends = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0) };
+        bends.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); bends.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        bends.Controls.Add(new Label { Text = "◀ 오른쪽 모니터 작게", AutoSize = true, ForeColor = Muted, Anchor = AnchorStyles.Left });
+        bends.Controls.Add(new Label { Text = "왼쪽 모니터 작게 ▶", AutoSize = true, ForeColor = Muted, Anchor = AnchorStyles.Right });
+        root.Controls.Add(bends);
+        balNum = new NumericUpDown { DecimalPlaces = 1, Increment = 0.1m, Minimum = -12, Maximum = 12, Width = 110, TextAlign = HorizontalAlignment.Right, Margin = new Padding(6, 4, 6, 0) };
+        balNum.ValueChanged += (_, _) => { if (!updating) SetBalance((double)balNum.Value); };
+        var bfine = Flow();
+        bfine.Controls.Add(BalButton("−1", -1)); bfine.Controls.Add(BalButton("−0.1", -0.1));
+        bfine.Controls.Add(balNum); bfine.Controls.Add(new Label { Text = "dB", AutoSize = true, Margin = new Padding(0, 8, 6, 0) });
+        bfine.Controls.Add(BalButton("+0.1", 0.1)); bfine.Controls.Add(BalButton("+1", 1));
+        bfine.Controls.Add(ZeroButton(() => SetBalance(0)));
+        bfine.Anchor = AnchorStyles.None;
+        root.Controls.Add(bfine);
+
+        autoBtn = new Button { Text = "마이크로 싱크·크기 자동 맞추기", AutoSize = true, Padding = new Padding(10, 4, 10, 4), BackColor = Accent, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 8, 8, 0) };
         autoBtn.FlatAppearance.BorderSize = 0;
         autoBtn.Click += async (_, _) => await RunAuto();
         clickBtn = new Button { AutoSize = true, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 8, 8, 0) };
         clickBtn.Click += (_, _) => SetClick(!clickOn);
         SetClick(false);
-        zeroBtn = new Button { Text = "0으로", AutoSize = true, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 8, 0, 0) };
-        foreach (var b in new Control[] { autoBtn, clickBtn, zeroBtn }) b.MinimumSize = new Size(0, 40);
-        zeroBtn.Click += (_, _) => SetSync(0);
-        var actions = Flow(); actions.Controls.AddRange([autoBtn, clickBtn, zeroBtn]); actions.Anchor = AnchorStyles.None;
+        zeroBtn = new Button { Visible = false };
+        foreach (var b in new Control[] { autoBtn, clickBtn }) b.MinimumSize = new Size(0, 40);
+        var actions = Flow(); actions.Controls.AddRange([autoBtn, clickBtn]); actions.Anchor = AnchorStyles.None;
         root.Controls.Add(actions);
-        autoMsg = Small("자동 맞추기: 앉는 자리 근처에 마이크를 두고 누르세요. 약 15초 동안 '휘익' 소리가 납니다.");
+        autoMsg = Small("자동 맞추기: 앉는 자리 가운데에 마이크를 두고 누르세요. 약 15초 동안 '휘익' 소리가 나며, 싱크와 두 모니터의 소리 크기를 함께 맞춥니다.");
         autoMsg.MaximumSize = new Size(560, 0);
         root.Controls.Add(autoMsg);
 
@@ -126,6 +150,13 @@ public sealed class SyncForm : Form
         if (app.CurrentEngine is { } e) e.TestClick = on;
     }
 
+    void SetBalance(double db)
+    {
+        db = Math.Round(Math.Clamp(db, -12, 12), 1);
+        app.SetBalance(db);
+        Refresh2();
+    }
+
     void SetSync(double ms)
     {
         ms = Math.Round(Math.Clamp(ms, -200, 200), 2);
@@ -139,7 +170,7 @@ public sealed class SyncForm : Form
         var mic = AutoSync.DefaultMic();
         if (eng == null) { autoMsg.Text = "소리 엔진이 꺼져 있어 자동 맞추기를 할 수 없습니다."; return; }
         if (mic == null) { autoMsg.Text = "마이크를 찾지 못했습니다."; return; }
-        busy = true; autoBtn.Enabled = false; zeroBtn.Enabled = false; bar.Enabled = false; num.Enabled = false;
+        busy = true; autoBtn.Enabled = false; bar.Enabled = false; num.Enabled = false; balBar.Enabled = false; balNum.Enabled = false;
         SetClick(false);
         autoMsg.ForeColor = Muted;
         autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중입니다. 조용히 기다려 주세요...";
@@ -149,7 +180,7 @@ public sealed class SyncForm : Form
         app.SaveSettings();
         autoMsg.ForeColor = ok ? Color.FromArgb(16, 124, 16) : Color.FromArgb(196, 43, 28);
         autoMsg.Text = (ok ? "✔ " : "✖ ") + msg;
-        busy = false; autoBtn.Enabled = true; zeroBtn.Enabled = true; bar.Enabled = true; num.Enabled = true;
+        busy = false; autoBtn.Enabled = true; bar.Enabled = true; num.Enabled = true; balBar.Enabled = true; balNum.Enabled = true;
         Refresh2();
     }
 
@@ -168,7 +199,10 @@ public sealed class SyncForm : Form
             {
                 bar.Value = (int)Math.Round(Math.Clamp(s.SyncMs, -100, 100) * 10);
                 if (!num.Focused) num.Value = (decimal)Math.Round(s.SyncMs, 2);
+                balBar.Value = (int)Math.Round(Math.Clamp(s.BalanceDb, -12, 12) * 10);
+                if (!balNum.Focused) balNum.Value = (decimal)Math.Round(s.BalanceDb, 1);
             }
+            balBig.Text = AutoSync.DescribeDb(s.BalanceDb);
             int bi = buffer.Items.IndexOf($"{(int)s.BufferMs} ms");
             buffer.SelectedIndex = bi >= 0 ? bi : 1;
             autostart.Checked = TrayApp.IsAutostart();
@@ -186,6 +220,18 @@ public sealed class SyncForm : Form
     static FlowLayoutPanel Row(params Control[] cs) { var f = Flow(); f.Controls.AddRange(cs); return f; }
     Label Header(string text) => new() { Text = text, AutoSize = true, Font = new Font(Font.FontFamily, 10.5f, FontStyle.Bold), Margin = new Padding(0, 16, 0, 2) };
     static Label Small(string text) => new() { Text = text, AutoSize = true, ForeColor = Muted, Font = new Font("맑은 고딕", 9f), Margin = new Padding(0, 4, 0, 0) };
+    Button BalButton(string text, double step)
+    {
+        var b = new Button { Text = text, AutoSize = true, MinimumSize = new Size(52, 0), Margin = new Padding(2, 2, 2, 0) };
+        b.Click += (_, _) => SetBalance(app.Settings.BalanceDb + step);
+        return b;
+    }
+    static Button ZeroButton(Action a)
+    {
+        var b = new Button { Text = "0", AutoSize = true, MinimumSize = new Size(40, 0), Margin = new Padding(10, 2, 2, 0) };
+        b.Click += (_, _) => a();
+        return b;
+    }
     Button StepButton(string text, double step)
     {
         var b = new Button { Text = text, AutoSize = true, MinimumSize = new Size(52, 0), Margin = new Padding(2, 2, 2, 0) };

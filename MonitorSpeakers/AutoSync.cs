@@ -11,7 +11,7 @@ namespace MonitorSpeakers;
 /// </summary>
 public static class AutoSync
 {
-    public sealed record Result(bool Ok, double DeltaMs, double SpreadMs, int Pairs, double Snr, string Message);
+    public sealed record Result(bool Ok, double DeltaMs, double SpreadMs, int Pairs, double Snr, string Message, double LevelDb = 0, double LevelSpreadDb = 0);
 
     const int Pairs = 6;
     const double PairGap = 0.6, SideGap = 0.3, ChirpSec = 0.03;
@@ -51,7 +51,7 @@ public static class AutoSync
         Thread.Sleep(400);
 
         int sr = eng.Source.Rate;
-        float g = Math.Max(0.02f, eng.Left.Gain);
+        float g = Math.Max(0.02f, Math.Max(eng.Left.Gain, eng.Right.Gain));
         var wave = Chirp(sr, Math.Min(0.9f, 0.5f / g)); // Windows 볼륨이 낮아도 잘 들리도록
         long start = eng.SourcePos + (long)(sr * 0.3);
         for (int k = 0; k < Pairs; k++)
@@ -97,9 +97,11 @@ public static class AutoSync
         // 봉우리 꼭짓점을 포물선으로 보간해 샘플 이하 위치를 구한다
         double Fine(int i) => i <= 0 || i >= len - 1 ? i : i + 0.5 * (c[i - 1] - c[i + 1]) / (c[i - 1] - 2 * c[i] + c[i + 1]);
         var d = new List<double>();
+        var lv = new List<double>();
         for (int k = 0; k < Pairs; k++)
         {
             double tl = Fine(peaks[2 * k]), tr = Fine(peaks[2 * k + 1]);
+            lv.Add(20 * Math.Log10(c[peaks[2 * k]] / c[peaks[2 * k + 1]]));
             double gapMs = (tr - tl) * 1000.0 / micRate;
             if (Math.Abs(gapMs - SideGap * 1000) > 120)
                 return new(false, 0, 0, 0, snr, "소리 간격이 예상과 달라 측정을 믿을 수 없습니다. 주변이 조용할 때 다시 해 보세요.");
@@ -108,28 +110,37 @@ public static class AutoSync
         d.Sort();
         double med = (d[Pairs / 2 - 1] + d[Pairs / 2]) / 2;
         double spread = d[^1] - d[0];
-        return new(true, med, spread, Pairs, snr, "");
+        lv.Sort();
+        double lmed = (lv[Pairs / 2 - 1] + lv[Pairs / 2]) / 2;
+        return new(true, med, spread, Pairs, snr, "", lmed, lv[^1] - lv[0]);
     }
 
     /// <summary>재고 → 적용하고 → 다시 재서 남은 차이를 확인한다(최대 3번).</summary>
-    public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress)
+    public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress, bool matchLevel = true)
     {
-        double before = s.SyncMs;
+        double before = s.SyncMs, beforeBal = s.BalanceDb;
         Result? last = null;
         for (int round = 1; round <= 3; round++)
         {
             progress($"측정 {round}회차...");
             var r = Measure(eng, mic, progress);
-            Log.Write($"autosync round {round}: ok={r.Ok} delta={r.DeltaMs:0.000}ms spread={r.SpreadMs:0.000}ms snr={r.Snr:0.0} sync={s.SyncMs:0.00} {r.Message}");
+            Log.Write($"autosync round {round}: ok={r.Ok} delta={r.DeltaMs:0.000}ms spread={r.SpreadMs:0.000}ms level={r.LevelDb:+0.00;-0.00}dB(±{r.LevelSpreadDb:0.00}) snr={r.Snr:0.0} sync={s.SyncMs:0.00} bal={s.BalanceDb:0.0} {r.Message}");
             if (!r.Ok) return (false, r.Message);
             last = r;
-            if (Math.Abs(r.DeltaMs) < 0.05) break;
+            bool levelOk = !matchLevel || Math.Abs(r.LevelDb) < 0.3;
+            if (Math.Abs(r.DeltaMs) < 0.05 && levelOk) break;
             s.SyncMs = Math.Round(Math.Clamp(s.SyncMs + r.DeltaMs, -200, 200), 2);
+            if (!levelOk) s.BalanceDb = Math.Round(Math.Clamp(s.BalanceDb + r.LevelDb, -12, 12), 1);
             apply();
             Thread.Sleep(800);
         }
-        return (true, $"완료: {Describe(before)} → {Describe(s.SyncMs)} (남은 차이 {Math.Abs(last!.DeltaMs):0.00} ms, 측정 흔들림 {last.SpreadMs:0.00} ms)");
+        var msg = $"싱크 {Describe(before)} → {Describe(s.SyncMs)} (남은 차이 {Math.Abs(last!.DeltaMs):0.00} ms)";
+        if (matchLevel) msg += $"\n크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} (남은 차이 {Math.Abs(last.LevelDb):0.0} dB)";
+        return (true, "완료: " + msg);
     }
+
+    public static string DescribeDb(double db) =>
+        Math.Abs(db) < 0.05 ? "균형 (0 dB)" : db > 0 ? $"왼쪽 {db:0.0} dB 줄임" : $"오른쪽 {-db:0.0} dB 줄임";
 
     public static string Describe(double ms) =>
         Math.Abs(ms) < 0.005 ? "0 ms" : ms > 0 ? $"왼쪽 {ms:0.00} ms 늦춤" : $"오른쪽 {-ms:0.00} ms 늦춤";

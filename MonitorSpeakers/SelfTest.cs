@@ -269,4 +269,224 @@ static class SelfTest
         }
         catch (Exception ex) { Log.Write("error: " + ex); return 1; }
     }
+    /// <summary>
+    /// 앱이 더하는 지연을 마이크로 잰다: 같은 방식으로 (가) 가상 장치(앱 경유)와 (나) 왼쪽 모니터에 직접 처프를 내고
+    /// 재생 시작부터 마이크 도착까지의 시간을 비교한다. 결과는 latency.txt.
+    /// </summary>
+    public static int Latency(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "latency.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            var mic = AutoSync.DefaultMic()!;
+            var virt = Devices.Find(DataFlow.Render, s.VirtualRenderName)!;
+            var left = Devices.Find(DataFlow.Render, s.LeftName)!;
+            double One(MMDevice dev) => ChirpDelay(mic, dev);
+            var a = new List<double>(); var b2 = new List<double>();
+            for (int i = 0; i < 4; i++) { a.Add(One(virt)); b2.Add(One(left)); }
+            a.Sort(); b2.Sort();
+            Log.Write($"앱 경유: {string.Join(", ", a.Select(x => x.ToString("0.0")))} ms");
+            Log.Write($"모니터 직접: {string.Join(", ", b2.Select(x => x.ToString("0.0")))} ms");
+            Log.Write($"앱이 더하는 지연(중앙값 차) ≈ {(a[1] + a[2]) / 2 - (b2[1] + b2[2]) / 2:0.0} ms");
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+    static double ChirpDelay(MMDevice mic, MMDevice dev)
+    {
+        var rec = new List<(long tick, float v)>(); var gate = new object();
+        using var src = new CaptureSource(mic);
+        int rate = src.Rate;
+        src.Frames += (b, n) => { long now = System.Diagnostics.Stopwatch.GetTimestamp(); lock (gate) for (int i = 0; i < n; i++) rec.Add((now - (long)((n - i) * (double)System.Diagnostics.Stopwatch.Frequency / rate), (b[2 * i] + b[2 * i + 1]) / 2)); };
+        src.Start(); Thread.Sleep(500);
+        var fmt = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        var buf = new BufferedWaveProvider(fmt);
+        int n0 = (int)(48000 * 0.03);
+        var tplSrc = new float[n0];
+        for (int i = 0; i < n0; i++) { double t = (double)i / 48000; tplSrc[i] = (float)(0.5 * (0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (n0 - 1))) * Math.Sin(2 * Math.PI * (800 * t + 4200 * t * t / 0.06))); }
+        var st = new float[48000 * 2]; // 0.5초 무음 뒤 처프
+        for (int i = 0; i < n0; i++) { st[(24000 + i) * 2] = tplSrc[i]; st[(24000 + i) * 2 + 1] = tplSrc[i]; }
+        var bytes = new byte[st.Length * 4]; Buffer.BlockCopy(st, 0, bytes, 0, bytes.Length); buf.AddSamples(bytes, 0, bytes.Length);
+        using var o = new WasapiOut(dev, AudioClientShareMode.Shared, true, 20); o.Init(buf);
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        o.Play(); Thread.Sleep(1500); o.Stop();
+        (long tick, float v)[] r; lock (gate) r = rec.ToArray();
+        // 정합 필터
+        int m = n0; double best = 0; int bi = -1;
+        for (int k = 0; k + m < r.Length; k++)
+        {
+            double acc = 0; for (int j = 0; j < m; j += 1) acc += r[k + j].v * tplSrc[j];
+            if (Math.Abs(acc) > best) { best = Math.Abs(acc); bi = k; }
+        }
+        double ms = (r[bi].tick - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency - 500; // 처프는 0.5초 뒤
+        return ms;
+    }
+
+    /// <summary>
+    /// 지연 조합 시험: 앱 안에서 엔진을 직접 돌리며 (입력 단위, 출력 버퍼, 링 버퍼)를 바꿔 마이크로 지연을 잰다.
+    /// 실행 중인 앱은 미리 꺼 둬야 한다. 결과는 latency_matrix.txt.
+    /// </summary>
+    public static int LatencyMatrix(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "latency_matrix.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            var mic = AutoSync.DefaultMic()!;
+            var virt = Devices.Find(DataFlow.Render, s.VirtualRenderName)!;
+            var vcap = Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!;
+            var left = Devices.Find(DataFlow.Render, s.LeftName)!;
+            var right = Devices.Find(DataFlow.Render, s.RightName)!;
+            double Med(List<double> x) { x.Sort(); return x.Count % 2 == 1 ? x[x.Count / 2] : (x[x.Count / 2 - 1] + x[x.Count / 2]) / 2; }
+            var d = new List<double>(); for (int i = 0; i < 3; i++) d.Add(ChirpDelay(mic, left));
+            double direct = Med(d);
+            Log.Write($"모니터 직접 {direct:0.0} ms");
+            var combos = new List<(int cap, int outMs, double buf)>();
+            foreach (var a in args.Skip(1)) { var p = a.Split(','); combos.Add((int.Parse(p[0]), int.Parse(p[1]), double.Parse(p[2]))); }
+            if (combos.Count == 0) combos.AddRange(new[] { (10, 20, 25.0), (10, 20, 15.0), (10, 10, 15.0), (5, 10, 10.0), (3, 6, 8.0), (3, 3, 6.0) });
+            foreach (var (capMs, outMs, buf) in combos)
+            {
+                var t = new Settings { Mode = s.Mode, SyncMs = 0, BufferMs = buf, OutputLatencyMs = outMs, CaptureMs = capMs };
+                using var eng = new Engine(new CaptureSource(vcap, capMs), left, right, t);
+                eng.Start(); Thread.Sleep(1500);
+                long u0 = eng.Left.Underruns + eng.Right.Underruns;
+                var v = new List<double>(); for (int i = 0; i < 3; i++) v.Add(ChirpDelay(mic, virt));
+                Thread.Sleep(3000);
+                long u = eng.Left.Underruns + eng.Right.Underruns - u0;
+                double m = Med(v);
+                Log.Write($"입력 {capMs}ms 출력 {outMs}ms 버퍼 {buf}ms: 전체 {m:0.0} ms, 앱이 더함 {m - direct:0.0} ms, 끊김 {u}회 (재기 {string.Join("/", v.Select(x => x.ToString("0.0")))})");
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>VB-CABLE만의 지연: CABLE Input에 처프를 내고 같은 프로세스에서 CABLE Output 도착 시각을 잰다(실행 중 앱과 함께 돌려도 됨).</summary>
+    public static int CableDelay(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "cable.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            var vin = Devices.Find(DataFlow.Render, s.VirtualRenderName)!;
+            var vout = Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!;
+            var v = new List<double>();
+            int reps = args.Length > 1 ? int.Parse(args[1]) : 5;
+            for (int i = 0; i < reps; i++) v.Add(ChirpDelay(vout, vin));
+            Log.Write($"CABLE 지연(재생 시작→CABLE Output 도착): {string.Join(", ", v.Select(x => x.ToString("0.0")))} ms");
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    sealed class Rec
+    {
+        readonly List<(long tick, float v)> r = new(); readonly object g = new(); readonly int rate;
+        public Rec(ISource s) { rate = s.Rate; s.Frames += (b, n) => { long now = System.Diagnostics.Stopwatch.GetTimestamp(); lock (g) for (int i = 0; i < n; i++) r.Add((now - (long)((n - i) * (double)System.Diagnostics.Stopwatch.Frequency / rate), (b[2 * i] + b[2 * i + 1]) / 2)); }; }
+        public void Clear() { lock (g) r.Clear(); }
+        public double Find(float[] tpl, long t0)
+        {
+            (long tick, float v)[] a; lock (g) a = r.ToArray();
+            double best = 0; int bi = 0;
+            for (int k = 0; k + tpl.Length < a.Length; k++) { double acc = 0; for (int j = 0; j < tpl.Length; j++) acc += a[k + j].v * tpl[j]; if (Math.Abs(acc) > best) { best = Math.Abs(acc); bi = k; } }
+            return (a[bi].tick - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency - 500;
+        }
+    }
+    static float[] Tpl() { int n0 = 1440; var t = new float[n0]; for (int i = 0; i < n0; i++) { double x = (double)i / 48000; t[i] = (float)(0.5 * (0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (n0 - 1))) * Math.Sin(2 * Math.PI * (800 * x + 4200 * x * x / 0.06))); } return t; }
+    static long PlayChirp(MMDevice dev, float[] tpl)
+    {
+        var buf = new BufferedWaveProvider(WaveFormat.CreateIeeeFloatWaveFormat(48000, 2));
+        var st = new float[48000 * 2]; for (int i = 0; i < tpl.Length; i++) { st[(24000 + i) * 2] = tpl[i]; st[(24000 + i) * 2 + 1] = tpl[i]; }
+        var bytes = new byte[st.Length * 4]; Buffer.BlockCopy(st, 0, bytes, 0, bytes.Length); buf.AddSamples(bytes, 0, bytes.Length);
+        using var o = new WasapiOut(dev, AudioClientShareMode.Shared, true, 20); o.Init(buf);
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); o.Play(); Thread.Sleep(1300); o.Stop(); return t0;
+    }
+
+    /// <summary>지연을 나눠 잰다: 재생→CABLE Output 도착(가상 장치 몫), →마이크 도착(전체). 앱은 꺼 두고 돌린다. 결과 split.txt.</summary>
+    public static int Split(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "split.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            var mic = AutoSync.DefaultMic()!;
+            var virt = Devices.Find(DataFlow.Render, s.VirtualRenderName)!;
+            var vcap = Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!;
+            var left = Devices.Find(DataFlow.Render, s.LeftName)!;
+            var right = Devices.Find(DataFlow.Render, s.RightName)!;
+            var tpl = Tpl();
+            using var micSrc = new CaptureSource(mic); var mr = new Rec(micSrc); micSrc.Start(); Thread.Sleep(300);
+            var dl = new List<double>();
+            for (int i = 0; i < 3; i++) { mr.Clear(); long t0 = PlayChirp(left, tpl); dl.Add(mr.Find(tpl, t0)); }
+            dl.Sort(); Log.Write($"모니터 직접(재생→마이크): {string.Join("/", dl.Select(x => x.ToString("0.0")))} ms");
+            var combos = new List<(int cap, int outMs, double buf)>();
+            foreach (var a in args.Skip(1)) { var p = a.Split(','); combos.Add((int.Parse(p[0]), int.Parse(p[1]), double.Parse(p[2]))); }
+            if (combos.Count == 0) combos.AddRange(new[] { (10, 20, 25.0), (10, 10, 15.0) });
+            foreach (var (capMs, outMs, buf) in combos)
+            {
+                var t = new Settings { Mode = RouteMode.Same, SyncMs = 0, BufferMs = buf, OutputLatencyMs = outMs, CaptureMs = capMs };
+                using var eng = new Engine(new CaptureSource(vcap, capMs), left, right, t);
+                var cr = new Rec(eng.Source);
+                eng.Start(); Thread.Sleep(1500);
+                for (int i = 0; i < 3; i++)
+                {
+                    cr.Clear(); mr.Clear(); long t0 = PlayChirp(virt, tpl);
+                    double c1 = cr.Find(tpl, t0), m1 = mr.Find(tpl, t0);
+                    Log.Write($"입력 {capMs} 출력 {outMs} 버퍼 {buf}: CABLE 도착 {c1:0.0} ms, 마이크 도착 {m1:0.0} ms → 앱 안+출력 {m1 - c1:0.0} ms, 채움 {eng.Left.FillMs:0.0}ms");
+                }
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>실제 CABLE 입력으로 엔진을 오래 돌려 끊김을 센다. 앱은 꺼 둔다. 인자: cap,out,buf 초. 결과 stability.txt.</summary>
+    public static int Stability(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "stability.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            var p = args[1].Split(','); int secs = int.Parse(args[2]);
+            var t = new Settings { Mode = s.Mode, SyncMs = s.SyncMs, BufferMs = double.Parse(p[2]), OutputLatencyMs = int.Parse(p[1]), CaptureMs = int.Parse(p[0]) };
+            using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, t.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, t);
+            eng.Start(); Thread.Sleep(2000);
+            long u0 = eng.Left.Underruns + eng.Right.Underruns, h0 = eng.Left.HardCorrections + eng.Right.HardCorrections;
+            double minL = 1e9, minR = 1e9;
+            for (int i = 0; i < secs * 20; i++) { Thread.Sleep(50); minL = Math.Min(minL, eng.Left.FillMs); minR = Math.Min(minR, eng.Right.FillMs); }
+            Log.Write($"입력 {p[0]} 출력 {p[1]} 버퍼 {p[2]} {secs}초: 끊김 {eng.Left.Underruns + eng.Right.Underruns - u0}회, 강제 보정 {eng.Left.HardCorrections + eng.Right.HardCorrections - h0}회, 최소 채움 L {minL:0.0} / R {minR:0.0} ms");
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>엔진을 여러 번 새로 시작하며 싱크 차이를 마이크로 잰다(적용 안 함). 인자: 횟수 comp(1/0). 앱은 꺼 둔다. 결과 restarts.txt.</summary>
+    public static int Restarts(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "restarts.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            int n = int.Parse(args[1]); bool comp = args.Length > 2 && args[2] == "1";
+            var mic = AutoSync.DefaultMic()!;
+            for (int i = 0; i < n; i++)
+            {
+                using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+                eng.CompensationEnabled = comp;
+                eng.Left.Gain = s.LeftTrim; eng.Right.Gain = s.RightTrim;
+                eng.Start(); Thread.Sleep(2500); eng.Compensate(); Thread.Sleep(1000);
+                var r = AutoSync.Measure(eng, mic);
+                Log.Write($"#{i + 1} comp={comp}: 남은 싱크 차이 {r.DeltaMs:+0.00;-0.00} ms (흔들림 {r.SpreadMs:0.00}), 크기 차이 {r.LevelDb:+0.00;-0.00} dB, 출력 버퍼 L {eng.Left.QueuedMs:0.00} R {eng.Right.QueuedMs:0.00} ms, 보정 L {eng.CompL:0.00} R {eng.CompR:0.00}");
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
 }

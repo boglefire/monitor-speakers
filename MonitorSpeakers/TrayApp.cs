@@ -99,6 +99,7 @@ public sealed class TrayApp : ApplicationContext
 
     public void SetMode(RouteMode mode) { s.Mode = mode; s.Save(); engine?.Apply(s); }
     public void SetSync(double ms) { s.SyncMs = ms; s.Save(); engine?.Apply(s); }
+    public void SetBalance(double db) { s.BalanceDb = db; s.Save(); }
     public void SetBuffer(int ms) { s.BufferMs = ms; s.Save(); engine?.Apply(s); }
     public void SaveSettings() => s.Save();
     public Icon TrayIcon => icon.Icon!;
@@ -151,7 +152,7 @@ public sealed class TrayApp : ApplicationContext
             if (virtRender == null || virtCap == null) { SetStatus($"가상 장치({s.VirtualRenderName}) 없음 · VB-CABLE 설치 필요"); return; }
             if (leftDev == null || right == null) { SetStatus("모니터 장치를 찾지 못함 (꺼져 있음?)"); return; }
 
-            var e = new Engine(new CaptureSource(virtCap), leftDev, right, s);
+            var e = new Engine(new CaptureSource(virtCap, s.CaptureMs), leftDev, right, s);
             e.Start();
             engine = e;
             ourIds = [virtRender.ID, virtCap.ID, leftDev.ID, right.ID];
@@ -213,7 +214,7 @@ public sealed class TrayApp : ApplicationContext
             {
                 float g = 1f;
                 if (!softwareVolume) g = vol.Mute ? 0f : (float)Math.Pow(10, vol.MasterVolumeLevel / 20.0);
-                engine.Left.Gain = g; engine.Right.Gain = g;
+                engine.Left.Gain = g * s.LeftTrim; engine.Right.Gain = g * s.RightTrim;
             }
             catch { }
         }
