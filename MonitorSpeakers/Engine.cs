@@ -134,8 +134,8 @@ public sealed class OutputChannel : IWaveProvider
     public Func<float, float, (float, float)> Map = (l, r) => (l, r);
     public volatile float Gain = 1f;
     float curGain = 1f;
-    double targetFrames, fillEma; bool primed, snap;
-    public double TargetMs { set { lock (gate) { double t = value / 1000.0 * srcRate; if (Math.Abs(t - targetFrames) > 1) snap = true; targetFrames = t; } } get => targetFrames * 1000.0 / srcRate; }
+    double targetFrames, fillEma, pendingShift; bool primed;
+    public double TargetMs { set { lock (gate) { double t = value / 1000.0 * srcRate; if (primed) pendingShift += t - targetFrames; targetFrames = t; } } get => targetFrames * 1000.0 / srcRate; }
     public double FillMs { get { lock (gate) return avail * 1000.0 / srcRate; } }
     public double Adjust { get; private set; }
     public int Underruns { get; private set; }
@@ -148,10 +148,12 @@ public sealed class OutputChannel : IWaveProvider
         cap = srcRate * 2; ring = new float[cap * 2];
     }
 
+    long lastWriteTicks;
     public void Write(float[] src, int frames)
     {
         lock (gate)
         {
+            lastWriteTicks = Stopwatch.GetTimestamp();
             for (int i = 0; i < frames; i++)
             {
                 ring[2 * w] = src[2 * i]; ring[2 * w + 1] = src[2 * i + 1];
@@ -173,22 +175,32 @@ public sealed class OutputChannel : IWaveProvider
             // 처음이거나 바닥났으면 목표치만큼 모일 때까지 무음
             if (!primed)
             {
-                if (avail >= targetFrames) { primed = true; fillEma = avail; }
+                if (avail >= targetFrames) { primed = true; fillEma = avail - frac + srcRate * 0.005; }
                 else { outF.Clear(); return buffer.Length; }
             }
-            fillEma += (avail - fillEma) * 0.05; // 약 0.2초 평균 (입력 묶음 단위의 톱니 모양을 걸러 냄)
+            // 실제 지연 = 쌓인 양 + 마지막 입력 이후 흐른 시간. 입력·출력 박자가 엇갈려도 값이 흔들리지 않는다.
+            double since = (Stopwatch.GetTimestamp() - lastWriteTicks) / (double)Stopwatch.Frequency * srcRate;
+            fillEma += ((avail - frac + Math.Min(since, srcRate * 0.05)) - fillEma) * 0.05; // 약 0.2초 평균 (입력 묶음 단위의 톱니 모양을 걸러 냄)
             double err = fillEma - targetFrames;
             // 싱크 값을 바꾼 직후나 크게 어긋났을 때: 읽는 위치를 옮겨 한 번에 맞춘다.
             // 늦춰야 하면 이미 지나간 소리를 조금 되돌려 읽으므로 무음 구간이 생기지 않는다.
-            if (snap || Math.Abs(err) > srcRate * 0.040)
+            // 싱크 값을 바꾸면 바뀐 양만큼 정확히(소수 샘플까지) 읽는 위치를 옮긴다.
+            // 크게 어긋났을 때(40ms 이상)는 평균 버퍼 양 기준으로 다시 맞춘다.
+            // 늦춰야 하면 이미 지나간 소리를 조금 되돌려 읽으므로 무음 구간이 생기지 않는다.
+            double want = 0;
+            if (pendingShift != 0) { want = -pendingShift; pendingShift = 0; }
+            else if (Math.Abs(err) > srcRate * 0.040) want = err;
+            if (want != 0)
             {
-                long shift = (long)Math.Round(err);
                 long maxBack = cap - avail - srcRate / 10;
-                if (shift < -maxBack) shift = -maxBack;
-                if (shift > avail - 2) shift = avail - 2;
+                if (want < -maxBack) want = -maxBack;
+                if (want > avail - 3) want = avail - 3;
+                double total = frac + want;
+                long shift = (long)Math.Floor(total);
+                frac = total - shift;
                 r = (int)(((r + shift) % cap + cap) % cap);
-                avail -= shift; fillEma -= shift;
-                HardCorrections++; snap = false; err = fillEma - targetFrames;
+                avail -= shift; fillEma -= want;
+                HardCorrections++; err = fillEma - targetFrames;
             }
             // 오차 5ms → 0.1% 속도 보정(귀로 구별되지 않는 수준). 최대 ±0.5%
             double adj = Math.Clamp(err / srcRate * 0.2, -0.005, 0.005);
@@ -226,6 +238,13 @@ public sealed class Engine : IDisposable
     public string? FailReason;
     public volatile bool TestClick;
     long clickCounter;
+    readonly object injGate = new();
+    readonly List<(long at, bool left, float[] wave)> sched = new();
+    float[] bl = [], br = [];
+    /// <summary>지금까지 입력에서 받은 프레임 수(소리 시간축).</summary>
+    public long SourcePos => Interlocked.Read(ref clickCounter);
+    /// <summary>소리 시간축의 at 위치에 한쪽 모니터에서만 나갈 소리를 끼워 넣는다(자동 싱크용).</summary>
+    public void Schedule(long at, bool left, float[] wave) { lock (injGate) sched.Add((at, left, wave)); }
 
     public Engine(ISource source, MMDevice left, MMDevice right, Settings s)
     {
@@ -282,7 +301,30 @@ public sealed class Engine : IDisposable
                 }
             }
         }
-        clickCounter += n;
+        long pos = clickCounter;
+        lock (injGate)
+        {
+            if (sched.Count > 0)
+            {
+                if (bl.Length < n * 2) { bl = new float[n * 2]; br = new float[n * 2]; }
+                Array.Copy(b, bl, n * 2); Array.Copy(b, br, n * 2);
+                foreach (var (at, left, wave) in sched)
+                {
+                    var dst = left ? bl : br;
+                    for (int i = 0; i < n; i++)
+                    {
+                        long k = pos + i - at;
+                        if (k >= 0 && k < wave.Length) { dst[2 * i] += wave[k]; dst[2 * i + 1] += wave[k]; }
+                    }
+                }
+                sched.RemoveAll(x => x.at + x.wave.Length <= pos + n);
+                Interlocked.Add(ref clickCounter, n);
+                Left.Write(bl, n);
+                Right.Write(br, n);
+                return;
+            }
+        }
+        Interlocked.Add(ref clickCounter, n);
         Left.Write(b, n);
         Right.Write(b, n);
     }

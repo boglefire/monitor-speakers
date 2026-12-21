@@ -58,7 +58,7 @@ public sealed class TrayApp : ApplicationContext
         m.Items.Add(new ToolStripMenuItem("켜기", null, (_, _) => SetEnabled(!s.Enabled)) { Checked = s.Enabled });
         m.Items.Add(new ToolStripMenuItem("넓은 스테레오 (왼쪽 모니터=왼쪽 소리)", null, (_, _) => SetMode(RouteMode.WideStereo)) { Checked = s.Mode == RouteMode.WideStereo });
         m.Items.Add(new ToolStripMenuItem("두 모니터 같은 소리", null, (_, _) => SetMode(RouteMode.Same)) { Checked = s.Mode == RouteMode.Same });
-        m.Items.Add(new ToolStripMenuItem("싱크 맞추기...", null, (_, _) => ShowSync()));
+        m.Items.Add(new ToolStripMenuItem("설정·싱크 맞추기...", null, (_, _) => ShowSync()) { Font = new Font(m.Font, FontStyle.Bold) });
         m.Items.Add(new ToolStripSeparator());
         var dev = new ToolStripMenuItem("장치");
         dev.DropDownItems.Add(DeviceMenu("왼쪽 모니터", DataFlow.Render, () => s.LeftName, v => s.LeftName = v));
@@ -97,7 +97,18 @@ public sealed class TrayApp : ApplicationContext
         else { StopEngine(); RestoreDefault(); SetStatus("꺼짐 (소리는 왼쪽 모니터로)"); }
     }
 
-    void SetMode(RouteMode mode) { s.Mode = mode; s.Save(); engine?.Apply(s); }
+    public void SetMode(RouteMode mode) { s.Mode = mode; s.Save(); engine?.Apply(s); }
+    public void SetSync(double ms) { s.SyncMs = ms; s.Save(); engine?.Apply(s); }
+    public void SetBuffer(int ms) { s.BufferMs = ms; s.Save(); engine?.Apply(s); }
+    public void SaveSettings() => s.Save();
+    public Icon TrayIcon => icon.Icon!;
+    /// <summary>(상태 1=동작 0=꺼짐 -1=문제, 제목, 설명)</summary>
+    public (int, string, string) StatusInfo()
+    {
+        if (!s.Enabled) return (0, "꺼짐", "소리는 왼쪽 모니터에서만 납니다. 트레이 메뉴의 '켜기'로 다시 켤 수 있습니다.");
+        if (engine != null) return (1, "동작 중", $"{s.LeftName}  +  {s.RightName}");
+        return (-1, "연결 안 됨", status);
+    }
 
     public void ApplyLive() { s.Save(); engine?.Apply(s); }
     public Settings Settings => s;
@@ -217,13 +228,13 @@ public sealed class TrayApp : ApplicationContext
     }
 
     // ---------- 자동 실행 ----------
-    static bool IsAutostart()
+    public static bool IsAutostart()
     {
         using var k = Registry.CurrentUser.OpenSubKey(RunKey);
         return k?.GetValue(RunName) is string;
     }
 
-    static void SetAutostart(bool on)
+    public void SetAutostart(bool on)
     {
         using var k = Registry.CurrentUser.CreateSubKey(RunKey);
         if (on) k.SetValue(RunName, $"\"{Environment.ProcessPath}\"");

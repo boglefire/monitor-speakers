@@ -7,6 +7,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <NoWarn>CS0618</NoWarn>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>MonitorSpeakers</AssemblyName>
     <Product>모니터 스피커</Product>
   </PropertyGroup>
@@ -16,4 +17,5 @@
   </ItemGroup>
 
 </Project>
+
 

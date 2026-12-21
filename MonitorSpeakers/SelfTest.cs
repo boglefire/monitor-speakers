@@ -171,14 +171,16 @@ static class SelfTest
                         if (near != long.MinValue && Math.Abs(near - t) < rate / 5) d.Add((t - near) * 1000.0 / rate);
                     }
                 d.Sort();
-                string med = d.Count > 0 ? $"{d[d.Count / 2]:0.00}" : "n/a";
-                string rng = d.Count > 0 ? $"{d[0]:0.00}~{d[^1]:0.00}" : "";
+                string med = d.Count > 0 ? $"{d[d.Count / 2]:0.000}" : "n/a";
+                string rng = d.Count > 0 ? $"{d[0]:0.000}~{d[^1]:0.000}" : "";
                 Log.Write($"{title}: 설정 {sync:+0;-0;0}ms → 측정 (왼쪽-오른쪽) 중앙값 {med} ms, 범위 {rng}, 표본 {d.Count} | fill L={eng.Left.FillMs:0.0} R={eng.Right.FillMs:0.0} underruns={eng.Left.Underruns}/{eng.Right.Underruns}");
             }
             Phase("기준", 0, 4);
             Phase("왼쪽 늦춤", 30, 4);
             Phase("오른쪽 늦춤", -20, 4);
             Phase("미세", 3, 4);
+            Phase("0.01ms 단위", 3.37, 4);
+            Phase("0.01ms 단위 2", -1.23, 4);
             Phase("다시 0", 0, 4);
             cap.StopRecording();
             Log.Write("done. failed=" + eng.Failed);
@@ -240,6 +242,29 @@ static class SelfTest
             vol.MasterVolumeLevelScalar = orig; vol.Mute = origMute;
             cl.StopRecording(); cr.StopRecording();
             Log.Write($"볼륨 원래대로 {orig:0.00}");
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+    /// <summary>실제 모니터와 마이크로 자동 싱크를 돌려 본다(설정은 저장하지 않음). 결과는 autosync.txt.</summary>
+    public static int AutoSyncTest(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "autosync.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load();
+            if (args.Length > 1) s.SyncMs = double.Parse(args[1]);
+            var mic = AutoSync.DefaultMic() ?? throw new Exception("마이크 없음");
+            Log.Write($"마이크: {mic.FriendlyName}, 시작 싱크 {s.SyncMs:0.00}");
+            var gen = new GeneratorSource { Level = 0 };
+            using var eng = new Engine(gen, Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+            eng.Start(); Thread.Sleep(800);
+            var (ok, msg) = AutoSync.Calibrate(eng, s, mic, () => eng.Apply(s), m => Log.Write(m));
+            Log.Write($"결과 ok={ok}: {msg}");
+            // 한 번 더 재서 반복성 확인
+            var r = AutoSync.Measure(eng, mic);
+            Log.Write($"확인 측정: ok={r.Ok} 남은 차이 {r.DeltaMs:0.000} ms, 흔들림 {r.SpreadMs:0.000} ms, SNR {r.Snr:0}");
             return 0;
         }
         catch (Exception ex) { Log.Write("error: " + ex); return 1; }
