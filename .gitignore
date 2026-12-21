@@ -1,0 +1,8 @@
+bin/
+obj/
+app/*.pdb
+app/log.txt*
+app/settings.json
+*.txt
+!README*
+*.user

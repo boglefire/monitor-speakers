@@ -1,0 +1,44 @@
+# 모니터 스피커 (MonitorSpeakers)
+
+모니터 두 대(LG HDR 4K 왼쪽·오른쪽)의 내장 스피커를 한 쌍의 스피커처럼 쓰게 해 주는 작은 트레이 프로그램입니다. Voicemeeter Banana를 대신합니다.
+
+## 구조
+
+```
+앱들 → [CABLE Input] (Windows 기본 장치, 가상 장치 VB-CABLE)
+            ↓
+       [CABLE Output] → MonitorSpeakers.exe → LG 왼쪽 모니터 (왼쪽 소리)
+                                           → LG 오른쪽 모니터 (오른쪽 소리)
+```
+
+- 가상 장치는 VB-CABLE(무료, vb-audio.com)입니다. Windows에는 소리 하나를 두 장치로 나눠 보내는 기능이 없어서, 소리를 받을 가상 장치가 하나 필요합니다.
+- Windows 볼륨·볼륨 키·음소거가 그대로 작동합니다. 가상 장치가 하드웨어 볼륨을 내세우면 앱이 그 값을 읽어 직접 적용합니다(`TrayApp.OnTick`).
+- 두 모니터 시계가 미세하게 달라도 시간이 벌어지지 않도록, 출력마다 버퍼 양을 목표값으로 유지하며 아주 조금(최대 ±0.5%) 빠르게·느리게 다시 샘플링합니다(`OutputChannel`).
+- 싱크 값을 바꾸면 읽는 위치를 옮겨 바로 반영합니다. 늦출 때는 지난 소리를 다시 읽어서 무음 구간이 생기지 않습니다.
+- 앱을 끄거나(트레이 메뉴 → 종료/켜기 해제) 앱이 비정상 종료되면 기본 장치를 왼쪽 모니터로 되돌립니다.
+- 모니터가 꺼졌다 켜지면 2~3초 안에 다시 연결합니다.
+
+## 사용
+
+- 트레이 아이콘 왼쪽 클릭: 싱크 맞추기 창(딸깍 소리를 켜고 막대로 맞춤).
+- 오른쪽 클릭: 켜기/끄기, 넓은 스테레오 ↔ 두 모니터 같은 소리, 장치 고르기, 왼쪽/오른쪽 바꾸기, Windows 시작 시 자동 실행, 종료.
+- 설정은 exe 옆 `settings.json`, 기록은 `log.txt`.
+
+## 빌드·배포
+
+```powershell
+cd MonitorSpeakers
+dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o ..\app
+```
+
+.NET 10 데스크톱 런타임이 필요합니다(설치되어 있음). 실행 파일: `app\MonitorSpeakers.exe`.
+
+## 자체 시험
+
+소리가 나지 않는 장치로 확인합니다. 결과는 exe 옆 텍스트 파일에 남습니다.
+
+- `MonitorSpeakers.exe --list` → `devices.txt`: 장치·형식·볼륨 지원 목록
+- `MonitorSpeakers.exe --selftest-single "Realtek Digital Output"` → `selftest_single.txt`: 싱크 설정이 정확히 반영되는지(샘플 단위)
+- `MonitorSpeakers.exe --selftest "Realtek Digital Output" "Voicemeeter In 5" 80` → `selftest.txt`: 서로 다른 장치 두 개로 오래 돌릴 때 끊김·버퍼 안정성
+
+2026-12-21 결과: 싱크 설정 +30/−20/+3 ms → 측정 +30.3/−19.8/+3.2 ms. 80초 동안 끊김 0회.

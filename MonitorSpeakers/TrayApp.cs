@@ -1,0 +1,259 @@
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using Microsoft.Win32;
+using NAudio.CoreAudioApi;
+
+namespace MonitorSpeakers;
+
+public sealed class TrayApp : ApplicationContext
+{
+    readonly Settings s = Settings.Load();
+    readonly NotifyIcon icon;
+    readonly System.Windows.Forms.Timer tick = new() { Interval = 100 };
+    readonly MMDeviceEnumerator enumr = new();
+    Engine? engine;
+    MMDeviceNotificationClient? notify;
+    MMDevice? virtRender, leftDev;
+    AudioEndpointVolume? vol;
+    bool softwareVolume; // true면 Windows가 이미 볼륨을 적용했으므로 앱은 건드리지 않는다
+    string status = "시작 중";
+    DateTime nextTry = DateTime.MinValue;
+    volatile bool devicesChanged;
+    DateTime devicesChangedAt;
+    SyncForm? syncForm;
+    readonly SynchronizationContext ui;
+
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string RunName = "MonitorSpeakers";
+
+    public TrayApp()
+    {
+        ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        icon = new NotifyIcon { Icon = MakeIcon(), Visible = true, Text = "모니터 스피커" };
+        icon.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowSync(); };
+        icon.ContextMenuStrip = new ContextMenuStrip();
+        icon.ContextMenuStrip.Opening += (_, _) => BuildMenu();
+        BuildMenu();
+        try
+        {
+            notify = enumr.CreateNotificationClient(false);
+            notify.DeviceStateChanged += (_, e) => Changed(e.DeviceId);
+            notify.DeviceRemoved += (_, e) => Changed(e.DeviceId);
+        }
+        catch (Exception ex) { Log.Write("notify reg failed: " + ex.Message); }
+        tick.Tick += (_, _) => OnTick();
+        tick.Start();
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreDefault();
+        Application.ApplicationExit += (_, _) => { if (s.Enabled) { /* 종료 메뉴에서 처리 */ } };
+        Log.Write("app started");
+    }
+
+    // ---------- 메뉴 ----------
+    void BuildMenu()
+    {
+        var m = icon.ContextMenuStrip!;
+        m.Items.Clear();
+        m.Items.Add(new ToolStripMenuItem(status) { Enabled = false });
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(new ToolStripMenuItem("켜기", null, (_, _) => SetEnabled(!s.Enabled)) { Checked = s.Enabled });
+        m.Items.Add(new ToolStripMenuItem("넓은 스테레오 (왼쪽 모니터=왼쪽 소리)", null, (_, _) => SetMode(RouteMode.WideStereo)) { Checked = s.Mode == RouteMode.WideStereo });
+        m.Items.Add(new ToolStripMenuItem("두 모니터 같은 소리", null, (_, _) => SetMode(RouteMode.Same)) { Checked = s.Mode == RouteMode.Same });
+        m.Items.Add(new ToolStripMenuItem("싱크 맞추기...", null, (_, _) => ShowSync()));
+        m.Items.Add(new ToolStripSeparator());
+        var dev = new ToolStripMenuItem("장치");
+        dev.DropDownItems.Add(DeviceMenu("왼쪽 모니터", DataFlow.Render, () => s.LeftName, v => s.LeftName = v));
+        dev.DropDownItems.Add(DeviceMenu("오른쪽 모니터", DataFlow.Render, () => s.RightName, v => s.RightName = v));
+        dev.DropDownItems.Add(new ToolStripMenuItem("왼쪽/오른쪽 바꾸기", null, (_, _) => { (s.LeftName, s.RightName) = (s.RightName, s.LeftName); s.Save(); Restart(); }));
+        dev.DropDownItems.Add(new ToolStripSeparator());
+        dev.DropDownItems.Add(DeviceMenu("가상 장치 (재생)", DataFlow.Render, () => s.VirtualRenderName, v => s.VirtualRenderName = v));
+        dev.DropDownItems.Add(DeviceMenu("가상 장치 (녹음)", DataFlow.Capture, () => s.VirtualCaptureName, v => s.VirtualCaptureName = v));
+        m.Items.Add(dev);
+        m.Items.Add(new ToolStripMenuItem("Windows 시작 시 자동 실행", null, (_, _) => SetAutostart(!IsAutostart())) { Checked = IsAutostart() });
+        m.Items.Add(new ToolStripMenuItem("기록 파일 열기", null, (_, _) => { try { Process.Start(new ProcessStartInfo(Log.FilePath) { UseShellExecute = true }); } catch { } }));
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(new ToolStripMenuItem("종료 (소리를 왼쪽 모니터로 되돌림)", null, (_, _) => Quit()));
+    }
+
+    ToolStripMenuItem DeviceMenu(string title, DataFlow flow, Func<string> get, Action<string> set)
+    {
+        var item = new ToolStripMenuItem($"{title}: {get()}");
+        try
+        {
+            foreach (var d in Devices.List(flow))
+            {
+                var name = d.FriendlyName;
+                item.DropDownItems.Add(new ToolStripMenuItem(name, null, (_, _) => { set(name); s.Save(); Restart(); })
+                { Checked = name.Equals(get(), StringComparison.OrdinalIgnoreCase) || name.StartsWith(get(), StringComparison.OrdinalIgnoreCase) });
+            }
+        }
+        catch { }
+        return item;
+    }
+
+    void SetEnabled(bool on)
+    {
+        s.Enabled = on; s.Save();
+        if (on) Restart();
+        else { StopEngine(); RestoreDefault(); SetStatus("꺼짐 (소리는 왼쪽 모니터로)"); }
+    }
+
+    void SetMode(RouteMode mode) { s.Mode = mode; s.Save(); engine?.Apply(s); }
+
+    public void ApplyLive() { s.Save(); engine?.Apply(s); }
+    public Settings Settings => s;
+    public Engine? CurrentEngine => engine;
+
+    public void ShowSync()
+    {
+        if (syncForm == null || syncForm.IsDisposed) syncForm = new SyncForm(this);
+        syncForm.Show(); syncForm.Activate();
+    }
+
+    void Quit()
+    {
+        StopEngine();
+        RestoreDefault();
+        icon.Visible = false;
+        try { notify?.Dispose(); } catch { }
+        Log.Write("app exit");
+        ExitThread();
+    }
+
+    // ---------- 엔진 ----------
+    void Restart() { StopEngine(); nextTry = DateTime.MinValue; }
+
+    void StopEngine()
+    {
+        engine?.Dispose(); engine = null;
+        vol = null;
+    }
+
+    void TryStart()
+    {
+        StopEngine();
+        try
+        {
+            virtRender = Devices.Find(DataFlow.Render, s.VirtualRenderName);
+            var virtCap = Devices.Find(DataFlow.Capture, s.VirtualCaptureName);
+            leftDev = Devices.Find(DataFlow.Render, s.LeftName);
+            var right = Devices.Find(DataFlow.Render, s.RightName);
+            if (virtRender == null || virtCap == null) { SetStatus($"가상 장치({s.VirtualRenderName}) 없음 · VB-CABLE 설치 필요"); return; }
+            if (leftDev == null || right == null) { SetStatus("모니터 장치를 찾지 못함 (꺼져 있음?)"); return; }
+
+            var e = new Engine(new CaptureSource(virtCap), leftDev, right, s);
+            e.Start();
+            engine = e;
+            ourIds = [virtRender.ID, virtCap.ID, leftDev.ID, right.ID];
+
+            vol = virtRender.AudioEndpointVolume;
+            softwareVolume = ((int)vol.HardwareSupport & 1) == 0;
+            Log.Write($"virtual volume hw-support={vol.HardwareSupport} (app applies volume: {!softwareVolume})");
+
+            if (Devices.DefaultRenderId() != virtRender.ID)
+            {
+                Devices.SetDefault(virtRender.ID);
+                Log.Write("default device -> " + virtRender.FriendlyName);
+            }
+            SetStatus("동작 중");
+        }
+        catch (Exception ex)
+        {
+            Log.Write("start failed: " + ex);
+            SetStatus("시작 실패: " + ex.Message);
+            StopEngine();
+        }
+    }
+
+    void RestoreDefault()
+    {
+        try
+        {
+            var l = Devices.Find(DataFlow.Render, s.LeftName);
+            var v = Devices.Find(DataFlow.Render, s.VirtualRenderName);
+            if (l != null && (v == null || Devices.DefaultRenderId() == v.ID))
+            {
+                Devices.SetDefault(l.ID);
+                Log.Write("default device restored -> " + l.FriendlyName);
+            }
+        }
+        catch { }
+    }
+
+    void OnTick()
+    {
+        if (!s.Enabled) return;
+        if (devicesChanged && DateTime.Now - devicesChangedAt > TimeSpan.FromSeconds(1.5))
+        {
+            devicesChanged = false; Log.Write("devices changed, restarting"); Restart();
+        }
+        if (engine is { Failed: true })
+        {
+            SetStatus("다시 연결 중: " + engine.FailReason);
+            StopEngine(); nextTry = DateTime.Now.AddSeconds(2);
+        }
+        if (engine == null && DateTime.Now >= nextTry)
+        {
+            TryStart();
+            if (engine == null) nextTry = DateTime.Now.AddSeconds(3);
+        }
+        if (engine != null && vol != null)
+        {
+            try
+            {
+                float g = 1f;
+                if (!softwareVolume) g = vol.Mute ? 0f : (float)Math.Pow(10, vol.MasterVolumeLevel / 20.0);
+                engine.Left.Gain = g; engine.Right.Gain = g;
+            }
+            catch { }
+        }
+    }
+
+    void SetStatus(string text)
+    {
+        if (status == text) return;
+        status = text;
+        var t = "모니터 스피커 · " + text;
+        icon.Text = t.Length > 127 ? t[..127] : t;
+    }
+
+    // ---------- 자동 실행 ----------
+    static bool IsAutostart()
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(RunKey);
+        return k?.GetValue(RunName) is string;
+    }
+
+    static void SetAutostart(bool on)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(RunKey);
+        if (on) k.SetValue(RunName, $"\"{Environment.ProcessPath}\"");
+        else k.DeleteValue(RunName, false);
+    }
+
+    // ---------- 장치 변화 알림 (COM 스레드) ----------
+    volatile string[] ourIds = [];
+    void Changed(string id) { if (engine != null && ourIds.Contains(id)) { devicesChangedAt = DateTime.Now; devicesChanged = true; } }
+
+    static Icon MakeIcon()
+    {
+        var bmp = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            using var fill = new SolidBrush(Color.FromArgb(70, 160, 255));
+            using var pen = new Pen(Color.White, 2);
+            g.FillRectangle(fill, 1, 6, 13, 10); g.DrawRectangle(pen, 1, 6, 13, 10);
+            g.FillRectangle(fill, 18, 6, 13, 10); g.DrawRectangle(pen, 18, 6, 13, 10);
+            g.FillRectangle(Brushes.White, 6, 17, 3, 4); g.FillRectangle(Brushes.White, 23, 17, 3, 4);
+            g.FillEllipse(Brushes.White, 11, 22, 10, 8);
+        }
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { StopEngine(); icon.Dispose(); tick.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
