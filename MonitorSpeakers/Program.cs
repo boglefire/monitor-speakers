@@ -21,7 +21,10 @@ static class Program
 
         using var mutex = new Mutex(true, @"Local\MonitorSpeakers.Single", out bool first);
         using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MonitorSpeakers.Show");
-        if (!first) { showEvent.Set(); return 0; }
+        using var quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MonitorSpeakers.Quit");
+        bool quit = args.Length >= 1 && args[0] == "--quit";
+        if (!first) { (quit ? quitEvent : showEvent).Set(); return 0; }
+        if (quit) return 0; // 켜져 있지 않으면 할 일 없음
 
         ApplicationConfiguration.Initialize();
         var app = new TrayApp();
@@ -29,6 +32,9 @@ static class Program
         var ctx = SynchronizationContext.Current!;
         var waiter = new Thread(() => { while (showEvent.WaitOne()) ctx.Post(_ => app.ShowSync(), null); }) { IsBackground = true };
         waiter.Start();
+        // --quit 으로 실행하면 켜져 있는 앱을 메뉴의 '종료'와 똑같이 끈다(기본 장치를 왼쪽 스피커로 되돌림)
+        var quitter = new Thread(() => { if (quitEvent.WaitOne()) ctx.Post(_ => app.Quit(), null); }) { IsBackground = true };
+        quitter.Start();
         Application.Run(app);
         return 0;
     }

@@ -21,6 +21,8 @@ static class SelfTest
                 var mf = d.AudioClient.MixFormat;
                 Log.Write($"{flow} | {d.FriendlyName} | {mf.SampleRate}Hz {mf.Channels}ch | hwvol={d.AudioEndpointVolume.HardwareSupport} vol={d.AudioEndpointVolume.MasterVolumeLevelScalar:0.00} mute={d.AudioEndpointVolume.Mute}");
             }
+        var defId = Devices.DefaultRenderId();
+        Log.Write("기본 재생 장치: " + (Devices.List(DataFlow.Render).FirstOrDefault(x => x.ID == defId)?.FriendlyName ?? defId));
         return 0;
     }
 

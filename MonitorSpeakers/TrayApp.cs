@@ -149,8 +149,13 @@ public sealed class TrayApp : ApplicationContext
         syncForm.Show(); syncForm.Activate();
     }
 
-    void Quit()
+    public void Quit()
     {
+        // 타이머를 먼저 멈춘다. 멈추지 않으면 종료 직후 타이머가 엔진을 다시 켜고
+        // 기본 장치를 가상 장치로 되돌려, 종료 뒤 소리가 아무 데서도 안 나게 된다(2026-12-22 버그).
+        ending = true;
+        tick.Stop();
+        try { syncForm?.Close(); } catch { }
         StopEngine();
         RestoreDefault();
         icon.Visible = false;
