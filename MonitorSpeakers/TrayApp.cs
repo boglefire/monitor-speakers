@@ -45,6 +45,9 @@ public sealed class TrayApp : ApplicationContext
         tick.Start();
         AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreDefault();
         Application.ApplicationExit += (_, _) => { if (s.Enabled) { /* 종료 메뉴에서 처리 */ } };
+        // 끄기·재부팅·로그아웃 때 기본 장치를 왼쪽 모니터로 돌려 둔다.
+        // 다음 부팅 때 이 앱이 뜨기 전(시작 프로그램은 1~2분 늦게 뜰 수 있음)에도 소리가 끊기지 않게 하려는 것.
+        Microsoft.Win32.SystemEvents.SessionEnding += (_, e) => { ending = true; Log.Write($"session ending ({e.Reason})"); StopEngine(); RestoreDefault(); };
         Log.Write("app started");
     }
 
@@ -191,9 +194,10 @@ public sealed class TrayApp : ApplicationContext
         catch { }
     }
 
+    bool ending;
     void OnTick()
     {
-        if (!s.Enabled) return;
+        if (!s.Enabled || ending) return;
         if (devicesChanged && DateTime.Now - devicesChangedAt > TimeSpan.FromSeconds(1.5))
         {
             devicesChanged = false; Log.Write("devices changed, restarting"); Restart();
