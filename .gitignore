@@ -7,3 +7,4 @@ app/settings.json
 !README*
 *.user
 probe_bin/
+app/MonitorSpeakers.exe
