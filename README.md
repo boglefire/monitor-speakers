@@ -41,4 +41,12 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile
 - `MonitorSpeakers.exe --selftest-single "Realtek Digital Output"` → `selftest_single.txt`: 싱크 설정이 정확히 반영되는지(샘플 단위)
 - `MonitorSpeakers.exe --selftest "Realtek Digital Output" "Voicemeeter In 5" 80` → `selftest.txt`: 서로 다른 장치 두 개로 오래 돌릴 때 끊김·버퍼 안정성
 
-2026-12-21 결과: 싱크 설정 +30/−20/+3 ms → 측정 +30.3/−19.8/+3.2 ms. 80초 동안 끊김 0회.
+- `MonitorSpeakers.exe --probe` → `probe.txt`: 실제 기본 장치로 작은 1kHz 시험음(왼쪽만/오른쪽만)을 내고 두 모니터를 루프백으로 재서 좌우 나눔·볼륨·음소거를 확인(소리가 잠깐 남)
+
+2026-12-21 결과: 싱크 설정 +30/−20/+3 ms → 측정 +30.3/−19.8/+3.2 ms. 80초 동안 끊김 0회. 실제 모니터: 왼쪽 소리→왼쪽 모니터만, 오른쪽 소리→오른쪽 모니터만, Windows 볼륨 −10.5 dB → 출력 0.298배(이론값 0.299), 음소거 → 0.
+
+## 설치 상태 (2026-12-21)
+
+- VB-CABLE 설치(`C:\Program Files\VB\CABLE`), Voicemeeter 삭제.
+- 자동 실행: `HKCU\...\Run\MonitorSpeakers`.
+- 전환에 쓴 스크립트: `switch_to_app.ps1`.

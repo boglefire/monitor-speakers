@@ -186,4 +186,62 @@ static class SelfTest
         }
         catch (Exception ex) { Log.Write("error: " + ex); return 1; }
     }
+    /// <summary>
+    /// 실제 확인: 기본 장치로 작은 소리(왼쪽만→오른쪽만)를 내고 두 모니터를 루프백으로 녹음해 소리가 어디로 갔는지,
+    /// 가상 장치 볼륨을 절반으로 내렸을 때 줄어드는지 잰다. 결과는 probe.txt.
+    /// </summary>
+    public static int LiveProbe(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "probe.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var st = Settings.Load();
+            using var en = new MMDeviceEnumerator();
+            var def = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            Log.Write("기본 장치: " + def.FriendlyName);
+            var L = Devices.Find(DataFlow.Render, st.LeftName)!; var R = Devices.Find(DataFlow.Render, st.RightName)!;
+            long nl = 0, nr = 0; var gate = new object();
+            using var cl = new WasapiLoopbackCapture(L); using var cr = new WasapiLoopbackCapture(R);
+            double sl = 0, cl2 = 0, sr = 0, cr2 = 0; long il = 0, ir = 0;
+            void Acc(WaveInEventArgs e, ref double s, ref double c, ref long n, ref long idx)
+            {
+                for (int i = 0; i + 8 <= e.BytesRecorded; i += 8, idx++, n++)
+                {
+                    double v = (BitConverter.ToSingle(e.Buffer, i) + BitConverter.ToSingle(e.Buffer, i + 4)) / 2;
+                    double w = 2 * Math.PI * 1000 * idx / 48000.0; s += v * Math.Sin(w); c += v * Math.Cos(w);
+                }
+            }
+            cl.DataAvailable += (_, e) => { lock (gate) Acc(e, ref sl, ref cl2, ref nl, ref il); };
+            cr.DataAvailable += (_, e) => { lock (gate) Acc(e, ref sr, ref cr2, ref nr, ref ir); };
+            cl.StartRecording(); cr.StartRecording();
+            var vol = def.AudioEndpointVolume; float orig = vol.MasterVolumeLevelScalar; bool origMute = vol.Mute;
+            (double, double) Play(bool left, bool right)
+            {
+                var fmt = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+                var buf = new NAudio.Wave.BufferedWaveProvider(fmt);
+                var samples = new float[48000 * 2 * 6 / 10];
+                for (int i = 0; i < samples.Length / 2; i++) { float s = 0.05f * (float)Math.Sin(2 * Math.PI * 1000 * i / 48000.0); samples[2 * i] = left ? s : 0; samples[2 * i + 1] = right ? s : 0; }
+                var bytes = new byte[samples.Length * 4]; Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length); buf.AddSamples(bytes, 0, bytes.Length);
+                using var o = new WasapiOut(def, AudioClientShareMode.Shared, true, 30); o.Init(buf); o.Play();
+                Thread.Sleep(250); lock (gate) { sl = cl2 = sr = cr2 = 0; nl = nr = 0; }
+                Thread.Sleep(300);
+                double a, b; lock (gate) { a = nl > 0 ? 2 * Math.Sqrt(sl * sl + cl2 * cl2) / nl : 0; b = nr > 0 ? 2 * Math.Sqrt(sr * sr + cr2 * cr2) / nr : 0; }
+                Thread.Sleep(300); o.Stop(); Thread.Sleep(300);
+                return (a, b);
+            }
+            vol.Mute = false;
+            var p1 = Play(true, false); Log.Write($"왼쪽 소리만: 왼쪽 모니터 RMS {p1.Item1:0.0000}, 오른쪽 모니터 {p1.Item2:0.0000} (볼륨 {orig:0.00})");
+            var p2 = Play(false, true); Log.Write($"오른쪽 소리만: 왼쪽 모니터 {p2.Item1:0.0000}, 오른쪽 모니터 {p2.Item2:0.0000}");
+            vol.MasterVolumeLevelScalar = orig * 0.5f; Thread.Sleep(300);
+            var p3 = Play(true, false); Log.Write($"볼륨 절반({vol.MasterVolumeLevelScalar:0.00}, {vol.MasterVolumeLevel:0.0}dB): 왼쪽 모니터 {p3.Item1:0.0000} → 비율 {p3.Item1 / Math.Max(1e-9, p1.Item1):0.000}");
+            vol.Mute = true; Thread.Sleep(300);
+            var p4 = Play(true, false); Log.Write($"음소거: 왼쪽 모니터 {p4.Item1:0.0000}");
+            vol.MasterVolumeLevelScalar = orig; vol.Mute = origMute;
+            cl.StopRecording(); cr.StopRecording();
+            Log.Write($"볼륨 원래대로 {orig:0.00}");
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
 }
