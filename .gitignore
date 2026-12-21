@@ -8,3 +8,4 @@ app/settings.json
 *.user
 probe_bin/
 app/MonitorSpeakers.exe
+release_tmp/
