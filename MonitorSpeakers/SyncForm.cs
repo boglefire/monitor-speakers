@@ -18,6 +18,8 @@ public sealed class SyncForm : Form
     readonly TrackBar bar;
     readonly NumericUpDown num;
     readonly Button autoBtn;
+    CancellationTokenSource? cts;
+    const string AutoText = "마이크로 싱크·크기 자동 맞추기";
     readonly CheckBox autostart;
     readonly Button clickBtn;
     bool clickOn;
@@ -62,10 +64,12 @@ public sealed class SyncForm : Form
         rightDev = DeviceBox(DeviceSlot.Right, DataFlow.Render);
         var swap = new Button { Text = "⇄ 바꾸기", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 3, 0, 3) };
         swap.Click += (_, _) => { app.SwapSides(); Refresh2(); };
-        var devGrid = Grid(3);
+        var devGrid = Grid(4);
         devGrid.Controls.Add(FieldLabel("왼쪽"), 0, 0); devGrid.Controls.Add(leftDev, 1, 0);
-        devGrid.Controls.Add(swap, 2, 0); devGrid.SetRowSpan(swap, 2);
+        devGrid.Controls.Add(TestButton(true), 2, 0);
+        devGrid.Controls.Add(swap, 3, 0); devGrid.SetRowSpan(swap, 2);
         devGrid.Controls.Add(FieldLabel("오른쪽"), 0, 1); devGrid.Controls.Add(rightDev, 1, 1);
+        devGrid.Controls.Add(TestButton(false), 2, 1);
         root.Controls.Add(devGrid);
 
         // ── 소리 방식
@@ -103,9 +107,9 @@ public sealed class SyncForm : Form
             d => SetBalance(app.Settings.BalanceDb + d), () => SetBalance(0)));
 
         // ── 자동 맞추기
-        autoBtn = new Button { Text = "마이크로 싱크·크기 자동 맞추기", AutoSize = true, Padding = new Padding(12, 4, 12, 4), BackColor = Accent, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Anchor = AnchorStyles.None, Margin = new Padding(0, 0, 8, 0) };
+        autoBtn = new Button { Text = AutoText, AutoSize = true, Padding = new Padding(12, 4, 12, 4), BackColor = Accent, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Anchor = AnchorStyles.None, Margin = new Padding(0, 0, 8, 0) };
         autoBtn.FlatAppearance.BorderSize = 0;
-        autoBtn.Click += async (_, _) => await RunAuto();
+        autoBtn.Click += async (_, _) => { if (busy) { cts?.Cancel(); autoBtn.Text = "멈추는 중..."; autoBtn.Enabled = false; } else await RunAuto(); };
         clickBtn = new Button { AutoSize = true, Padding = new Padding(10, 4, 10, 4), Anchor = AnchorStyles.None, Margin = new Padding(0) };
         clickBtn.Click += (_, _) => SetClick(!clickOn);
         SetClick(false);
@@ -132,6 +136,10 @@ public sealed class SyncForm : Form
         root.Controls.Add(adv);
         stats = Small("");
         stats.Margin = new Padding(0, 6, 0, 0);
+        // 숫자가 0.5초마다 바뀌며 글자 폭이 달라져도 창 너비가 따라 흔들리지 않게,
+        // 이 줄은 크기를 스스로 정하지 않고 다른 칸이 정한 너비만 채운다.
+        stats.AutoSize = false; stats.Dock = DockStyle.Fill; stats.AutoEllipsis = true;
+        stats.Height = TextRenderer.MeasureText("지연 0", stats.Font).Height + 4;
         root.Controls.Add(stats);
 
         // ── 아래
@@ -147,10 +155,10 @@ public sealed class SyncForm : Form
         Controls.Add(root);
         AcceptButton = close; CancelButton = close;
         Refresh2();
-        Shown += (_, _) => FitRows();
+        Shown += (_, _) => { FitRows(); autoBtn.MinimumSize = autoBtn.Size; };
         t.Tick += (_, _) => Refresh2();
         t.Start();
-        FormClosing += (_, _) => { SetClick(false); t.Stop(); };
+        FormClosing += (_, _) => { cts?.Cancel(); SetClick(false); t.Stop(); };
     }
 
     // ---------- 동작 ----------
@@ -182,15 +190,20 @@ public sealed class SyncForm : Form
         if (eng == null) { autoMsg.Text = "소리 엔진이 꺼져 있어 자동 맞추기를 할 수 없습니다."; return; }
         if (mic == null) { autoMsg.Text = "마이크를 찾지 못했습니다."; return; }
         busy = true; SetEditable(false);
+        cts = new CancellationTokenSource();
+        autoBtn.Enabled = true; autoBtn.Text = "■  멈추기";
         SetClick(false);
         autoMsg.ForeColor = Muted;
         autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중입니다. 조용히 기다려 주세요...";
         var s = app.Settings;
         var (ok, msg) = await Task.Run(() => AutoSync.Calibrate(eng, s, mic, () => eng.Apply(s),
-            p => BeginInvoke(() => autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중: {p}")));
+            p => BeginInvoke(() => autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중: {p}"), true, cts.Token));
+        bool cancelled = cts.IsCancellationRequested;
+        cts.Dispose(); cts = null;
+        autoBtn.Text = AutoText;
         app.SaveSettings();
-        autoMsg.ForeColor = ok ? Color.FromArgb(16, 124, 16) : Color.FromArgb(196, 43, 28);
-        autoMsg.Text = (ok ? "✔ " : "✖ ") + msg;
+        autoMsg.ForeColor = ok ? Color.FromArgb(16, 124, 16) : cancelled ? Muted : Color.FromArgb(196, 43, 28);
+        autoMsg.Text = (ok ? "✔ " : cancelled ? "■ " : "✖ ") + msg;
         busy = false; SetEditable(true);
         Refresh2();
     }
@@ -317,6 +330,13 @@ public sealed class SyncForm : Form
         return p;
     }
 
+    Button TestButton(bool left)
+    {
+        var b = new Button { Text = "🔊 시험", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 3, 0, 3) };
+        new ToolTip().SetToolTip(b, (left ? "왼쪽" : "오른쪽") + " 스피커에서만 '띵동' 소리를 냅니다.");
+        b.Click += (_, _) => { var m = app.TestSpeaker(left); if (m != "") { autoMsg.ForeColor = Muted; autoMsg.Text = m; } };
+        return b;
+    }
     static Label FieldLabel(string text) => new() { Text = text, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 14, 0) };
 
     Label Header(string text) => new() { Text = text, AutoSize = true, Font = new Font(Font.FontFamily, 10.5f, FontStyle.Bold), Margin = new Padding(0, 20, 0, 4) };

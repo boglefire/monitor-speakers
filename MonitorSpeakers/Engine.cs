@@ -264,6 +264,31 @@ public sealed class Engine : IDisposable
     public long SourcePos => Interlocked.Read(ref clickCounter);
     /// <summary>소리 시간축의 at 위치에 한쪽 모니터에서만 나갈 소리를 끼워 넣는다(자동 싱크용).</summary>
     public void Schedule(long at, bool left, float[] wave) { lock (injGate) sched.Add((at, left, wave)); }
+    /// <summary>스피커 확인용 '띵-동' 소리(약 0.7초). 볼륨과 상관없이 잘 들리는 크기로 만든다.</summary>
+    public static float[] Chime(int rate, float amp)
+    {
+        var notes = new[] { (f: 880.0, t0: 0.0, len: 0.35), (f: 660.0, t0: 0.3, len: 0.45) };
+        var w = new float[(int)(rate * 0.8)];
+        foreach (var (f, t0, len) in notes)
+        {
+            int s0 = (int)(t0 * rate), n = (int)(len * rate);
+            for (int i = 0; i < n && s0 + i < w.Length; i++)
+            {
+                double t = (double)i / rate;
+                double env = Math.Min(1, t / 0.005) * Math.Exp(-t * 6);
+                w[s0 + i] += (float)(amp * env * (Math.Sin(2 * Math.PI * f * t) + 0.3 * Math.Sin(2 * Math.PI * 2 * f * t)) / 1.3);
+            }
+        }
+        return w;
+    }
+    /// <summary>한쪽 스피커에서만 확인음을 낸다.</summary>
+    public void TestSide(bool left)
+    {
+        float g = Math.Max(0.02f, left ? Left.Gain : Right.Gain);
+        Schedule(SourcePos + Source.Rate / 20, left, Chime(Source.Rate, Math.Min(0.5f, 0.15f / g)));
+    }
+    /// <summary>아직 나가지 않은 시험음을 모두 지운다(자동 맞추기 멈춤).</summary>
+    public void ClearSchedule() { lock (injGate) sched.Clear(); }
 
     public Engine(ISource source, MMDevice left, MMDevice right, Settings s)
     {

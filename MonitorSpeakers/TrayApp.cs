@@ -116,6 +116,29 @@ public sealed class TrayApp : ApplicationContext
         Restart();
     }
 
+    /// <summary>한쪽 스피커 확인음. 엔진이 돌면 실제 소리 길로, 아니면 그 장치에 직접 낸다.</summary>
+    public string TestSpeaker(bool left)
+    {
+        if (engine != null) { engine.TestSide(left); return ""; }
+        var name = left ? s.LeftName : s.RightName;
+        var dev = string.IsNullOrEmpty(name) ? null : Devices.Find(DataFlow.Render, name);
+        if (dev == null) return (left ? "왼쪽" : "오른쪽") + " 스피커 장치를 찾지 못했습니다.";
+        new Thread(() =>
+        {
+            try
+            {
+                var fmt = NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+                var buf = new NAudio.Wave.BufferedWaveProvider(fmt);
+                var w = Engine.Chime(48000, 0.3f); var st = new float[w.Length * 2];
+                for (int i = 0; i < w.Length; i++) { st[2 * i] = w[i]; st[2 * i + 1] = w[i]; }
+                var b = new byte[st.Length * 4]; Buffer.BlockCopy(st, 0, b, 0, b.Length); buf.AddSamples(b, 0, b.Length);
+                using var o = new NAudio.Wave.WasapiOut(dev, AudioClientShareMode.Shared, true, 50); o.Init(buf); o.Play();
+                Thread.Sleep(1200); o.Stop();
+            }
+            catch (Exception ex) { Log.Write("test speaker failed: " + ex.Message); }
+        }) { IsBackground = true }.Start();
+        return "엔진이 꺼져 있어 장치에 직접 냈습니다.";
+    }
     public void SwapSides() { (s.LeftName, s.RightName) = (s.RightName, s.LeftName); s.Save(); Restart(); }
 
     void SetEnabled(bool on)

@@ -40,15 +40,16 @@ public static class AutoSync
     }
 
     /// <summary>한 번 잰다. DeltaMs &gt; 0 이면 오른쪽 모니터 소리가 그만큼 늦게 들린다.</summary>
-    public static Result Measure(Engine eng, MMDevice mic, Action<string>? progress = null)
+    public static Result Measure(Engine eng, MMDevice mic, Action<string>? progress = null, CancellationToken ct = default)
     {
+        void Wait(int ms) { if (ct.WaitHandle.WaitOne(ms)) { eng.ClearSchedule(); ct.ThrowIfCancellationRequested(); } }
         var rec = new List<float>(48000 * 6);
         var gate = new object();
         using var src = new CaptureSource(mic);
         int micRate = src.Rate;
         src.Frames += (b, n) => { lock (gate) for (int i = 0; i < n; i++) rec.Add((b[2 * i] + b[2 * i + 1]) * 0.5f); };
         src.Start();
-        Thread.Sleep(400);
+        Wait(400);
 
         int sr = eng.Source.Rate;
         float g = Math.Max(0.02f, Math.Max(eng.Left.Gain, eng.Right.Gain));
@@ -60,7 +61,7 @@ public static class AutoSync
             eng.Schedule(start + (long)(sr * (k * PairGap + SideGap)), false, wave);
         }
         progress?.Invoke("측정 중...");
-        Thread.Sleep((int)(1000 * (0.3 + Pairs * PairGap + 0.6)));
+        Wait((int)(1000 * (0.3 + Pairs * PairGap + 0.6)));
         float[] x; lock (gate) x = rec.ToArray();
 
         var tpl = Chirp(micRate, 1f);
@@ -115,29 +116,49 @@ public static class AutoSync
         return new(true, med, spread, Pairs, snr, "", lmed, lv[^1] - lv[0]);
     }
 
-    /// <summary>재고 → 적용하고 → 다시 재서 남은 차이를 확인한다(최대 3번).</summary>
-    public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress, bool matchLevel = true)
+    // 믿을 수 있는 측정의 기준. 2026-12-21~22 실제 측정에서 정상일 때 시험음/잡음 354~1437배, 흔들림 0.02~0.12ms,
+    // 마이크가 치우치거나 시끄러울 때 29~75배, 0.26~9.5ms였다.
+    const double MinSnr = 150, MaxSpreadMs = 0.5, MaxLevelDb = 10;
+
+    /// <summary>
+    /// 재고 → 적용하고 → 다시 재서 남은 차이를 확인한다(최대 3번).
+    /// 어느 회차든 실패·멈춤·믿을 수 없는 측정이면 맞추기 전 값으로 되돌린다.
+    /// </summary>
+    public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress, bool matchLevel = true, CancellationToken ct = default)
     {
         double before = s.SyncMs, beforeBal = s.BalanceDb;
+        (bool, string) Revert(string why)
+        {
+            s.SyncMs = before; s.BalanceDb = beforeBal; apply();
+            Log.Write("autosync reverted: " + why.Replace("\n", " "));
+            return (false, $"{why}\n맞추기 전 값으로 되돌렸습니다: 싱크 {Describe(before)}, 크기 {DescribeDb(beforeBal)}");
+        }
         Result? last = null;
         for (int round = 1; round <= 3; round++)
         {
             progress($"측정 {round}회차...");
-            var r = Measure(eng, mic, progress);
+            Result r;
+            try { r = Measure(eng, mic, progress, ct); }
+            catch (OperationCanceledException) { return Revert("멈췄습니다."); }
             Log.Write($"autosync round {round}: ok={r.Ok} delta={r.DeltaMs:0.000}ms spread={r.SpreadMs:0.000}ms level={r.LevelDb:+0.00;-0.00}dB(±{r.LevelSpreadDb:0.00}) snr={r.Snr:0.0} sync={s.SyncMs:0.00} bal={s.BalanceDb:0.0} {r.Message}");
-            if (!r.Ok) return (false, r.Message);
+            if (!r.Ok) return Revert(r.Message);
+            if (r.Snr < MinSnr || r.SpreadMs > MaxSpreadMs)
+                return Revert($"측정이 고르지 않아 믿을 수 없습니다(시험음이 잡음보다 {r.Snr:0}배 큼, 흔들림 {r.SpreadMs:0.00} ms). 주변을 조용히 하고 마이크를 두 스피커 가운데, 스피커 쪽을 향하게 둔 뒤 다시 해 보세요.");
+            if (matchLevel && Math.Abs(s.BalanceDb + r.LevelDb) > MaxLevelDb)
+                return Revert($"{(r.LevelDb < 0 ? "왼쪽" : "오른쪽")} 스피커가 마이크에 {Math.Abs(r.LevelDb):0.0} dB나 작게 들립니다. 마이크가 한쪽으로 치우쳤거나, 그 스피커 자체의 볼륨이 낮은지 확인해 주세요.");
             last = r;
             bool levelOk = !matchLevel || Math.Abs(r.LevelDb) < 0.3;
             if (Math.Abs(r.DeltaMs) < 0.05 && levelOk) break;
             s.SyncMs = Math.Round(Math.Clamp(s.SyncMs + r.DeltaMs, -200, 200), 2);
             if (!levelOk) s.BalanceDb = Math.Round(Math.Clamp(s.BalanceDb + r.LevelDb, -12, 12), 1);
             apply();
-            Thread.Sleep(800);
+            if (ct.WaitHandle.WaitOne(800)) return Revert("멈췄습니다.");
         }
         var msg = $"싱크 {Describe(before)} → {Describe(s.SyncMs)} (남은 차이 {Math.Abs(last!.DeltaMs):0.00} ms)";
         if (matchLevel) msg += $"\n크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} (남은 차이 {Math.Abs(last.LevelDb):0.0} dB)";
         return (true, "완료: " + msg);
     }
+
 
     public static string DescribeDb(double db) =>
         Math.Abs(db) < 0.05 ? "균형 (0 dB)" : db > 0 ? $"왼쪽 {db:0.0} dB 줄임" : $"오른쪽 {-db:0.0} dB 줄임";
