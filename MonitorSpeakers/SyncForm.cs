@@ -35,7 +35,7 @@ public sealed class SyncForm : Form
     {
         this.app = app;
         Text = "모니터 스피커";
-        Icon = app.TrayIcon;
+        Icon = TrayApp.AppIcon();
         Font = new Font("맑은 고딕", 10f);
         AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedSingle;

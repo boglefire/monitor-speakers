@@ -283,21 +283,19 @@ public sealed class TrayApp : ApplicationContext
     volatile string[] ourIds = [];
     void Changed(string id) { if (engine != null && ourIds.Contains(id)) { devicesChangedAt = DateTime.Now; devicesChanged = true; } }
 
+    /// <summary>실행 파일에 넣은 app.ico에서 알림 영역 크기(화면 배율 반영)에 맞는 그림을 고른다.</summary>
     static Icon MakeIcon()
     {
-        var bmp = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using var fill = new SolidBrush(Color.FromArgb(70, 160, 255));
-            using var pen = new Pen(Color.White, 2);
-            g.FillRectangle(fill, 1, 6, 13, 10); g.DrawRectangle(pen, 1, 6, 13, 10);
-            g.FillRectangle(fill, 18, 6, 13, 10); g.DrawRectangle(pen, 18, 6, 13, 10);
-            g.FillRectangle(Brushes.White, 6, 17, 3, 4); g.FillRectangle(Brushes.White, 23, 17, 3, 4);
-            g.FillEllipse(Brushes.White, 11, 22, 10, 8);
-        }
-        return Icon.FromHandle(bmp.GetHicon());
+        using var st = typeof(TrayApp).Assembly.GetManifestResourceStream("app.ico")!;
+        int px = (int)Math.Round(16 * (DeviceDpi() / 96.0));
+        return new Icon(st, px, px);
+    }
+    static int DeviceDpi() { using var g = Graphics.FromHwnd(IntPtr.Zero); return (int)g.DpiX; }
+    /// <summary>창 제목줄·작업 표시줄용 전체 아이콘.</summary>
+    public static Icon AppIcon()
+    {
+        using var st = typeof(TrayApp).Assembly.GetManifestResourceStream("app.ico")!;
+        return new Icon(st);
     }
 
     protected override void Dispose(bool disposing)
