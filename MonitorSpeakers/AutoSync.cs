@@ -161,7 +161,7 @@ public static class AutoSync
         string tail = verified ? "남은 차이" : "마지막 측정 차이를 반영";
         var msg = $"싱크 {Describe(before)} → {Describe(s.SyncMs)} ({tail} {Math.Abs(last!.DeltaMs):0.00} ms)";
         if (matchLevel) msg += $"\n크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} ({tail} {Math.Abs(last.LevelDb):0.0} dB)";
-        return (true, "완료: " + msg);
+        return (true, msg);
     }
 
 

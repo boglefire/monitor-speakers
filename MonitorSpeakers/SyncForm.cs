@@ -134,11 +134,11 @@ public sealed class SyncForm : Form
         adv.Controls.Add(FieldLabel("가상 장치 (재생)"), 0, 1); adv.Controls.Add(virtRender, 1, 1);
         adv.Controls.Add(FieldLabel("가상 장치 (녹음)"), 0, 2); adv.Controls.Add(virtCapture, 1, 2);
         root.Controls.Add(adv);
-        stats = Small("");
+        stats = new SmoothLabel { ForeColor = Muted, Font = new Font("맑은 고딕", 9f), Anchor = AnchorStyles.Left };
         stats.Margin = new Padding(0, 6, 0, 0);
         // 숫자가 0.5초마다 바뀌며 글자 폭이 달라져도 창 너비가 따라 흔들리지 않게,
         // 이 줄은 크기를 스스로 정하지 않고 다른 칸이 정한 너비만 채운다.
-        stats.AutoSize = false; stats.Dock = DockStyle.Fill; stats.AutoEllipsis = true;
+        stats.AutoSize = false; stats.Dock = DockStyle.Fill;
         stats.Height = TextRenderer.MeasureText("지연 0", stats.Font).Height + 4;
         root.Controls.Add(stats);
 
@@ -238,8 +238,11 @@ public sealed class SyncForm : Form
                 if (!cb.DroppedDown) ShowCurrent(cb);
             autostart.Checked = TrayApp.IsAutostart();
             var e = app.CurrentEngine;
-            stats.Text = e == null ? "엔진 정지" :
-                $"지연  왼쪽 {e.Left.TargetMs:0.0} ms · 오른쪽 {e.Right.TargetMs:0.0} ms     속도 보정 {e.Left.Adjust * 100:+0.000;-0.000}% / {e.Right.Adjust * 100:+0.000;-0.000}%     끊김 {e.Left.Underruns + e.Right.Underruns}회";
+            // 글자가 바뀔 때만 다시 그린다(깜빡임 방지). 속도 보정은 0.01% 단위면 충분하다.
+            static string Pct(double v) { var x = Math.Round(v * 100, 2); return x == 0 ? "0.00%" : $"{x:+0.00;-0.00}%"; }
+            var st = e == null ? "엔진 정지" :
+                $"지연 왼쪽 {e.Left.TargetMs:0.0} · 오른쪽 {e.Right.TargetMs:0.0} ms    속도 보정 {Pct(e.Left.Adjust)} / {Pct(e.Right.Adjust)}    끊김 {e.Left.Underruns + e.Right.Underruns}회";
+            if (stats.Text != st) stats.Text = st;
             if (clickOn && e != null) e.TestClick = true;
         }
         finally { updating = false; }
@@ -294,7 +297,7 @@ public sealed class SyncForm : Form
             if (match == null) { match = new DevItem(cur, DevItem.ShortOf(cur) + Missing, false); cb.Items.Add(match); }
         }
         if (!ReferenceEquals(cb.SelectedItem, match)) cb.SelectedItem = match;
-        tips.SetToolTip(cb, match.Full);
+        if (tips.GetToolTip(cb) != match.Full) tips.SetToolTip(cb, match.Full); // 매번 다시 걸면 말풍선이 깜빡이며 다시 뜬다
     }
 
     // ---------- 배치 도우미 ----------
@@ -387,4 +390,10 @@ public sealed class SyncForm : Form
         public override string ToString() => Text;
         public static string ShortOf(string name) { int i = name.IndexOf('('); return i > 0 ? name[..i].TrimEnd() : name; }
     }
+}
+
+/// <summary>다시 그릴 때 깜빡이지 않는 글자 칸.</summary>
+sealed class SmoothLabel : Label
+{
+    public SmoothLabel() { DoubleBuffered = true; SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true); }
 }
