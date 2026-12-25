@@ -63,7 +63,12 @@ public static class AutoSync
         progress?.Invoke("측정 중...");
         Wait((int)(1000 * (0.3 + Pairs * PairGap + 0.6)));
         float[] x; lock (gate) x = rec.ToArray();
+        return Analyze(x, micRate);
+    }
 
+    /// <summary>마이크 녹음에서 왼쪽·오른쪽 처프 쌍을 찾아 시간차와 크기 차이를 구한다.</summary>
+    static Result Analyze(float[] x, int micRate)
+    {
         var tpl = Chirp(micRate, 1f);
         int m = tpl.Length, len = x.Length - m;
         if (len < micRate) return new(false, 0, 0, 0, 0, "마이크에서 소리를 받지 못했습니다.");
@@ -114,6 +119,34 @@ public static class AutoSync
         lv.Sort();
         double lmed = (lv[Pairs / 2 - 1] + lv[Pairs / 2]) / 2;
         return new(true, med, spread, Pairs, snr, "", lmed, lv[^1] - lv[0]);
+    }
+
+    /// <summary>
+    /// 켜져 있는 앱을 그대로 두고 잰다(확인용). 기본 장치로 왼쪽만·오른쪽만 처프를 내므로 '넓은 스테레오'일 때만 뜻이 있다.
+    /// </summary>
+    public static Result MeasureThrough(MMDevice render, MMDevice mic)
+    {
+        const int rate = 48000;
+        var w = Chirp(rate, 0.9f);
+        var pcm = new float[(int)(rate * (0.5 + Pairs * PairGap + 0.3)) * 2];
+        for (int k = 0; k < Pairs; k++)
+            for (int i = 0; i < w.Length; i++)
+            {
+                pcm[2 * ((int)(rate * (0.5 + k * PairGap)) + i)] = w[i];
+                pcm[2 * ((int)(rate * (0.5 + k * PairGap + SideGap)) + i) + 1] = w[i];
+            }
+        var bytes = new byte[pcm.Length * 4]; Buffer.BlockCopy(pcm, 0, bytes, 0, bytes.Length);
+        using var ms = new MemoryStream(bytes);
+        var ws = new NAudio.Wave.RawSourceWaveStream(ms, NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(rate, 2));
+        var rec = new List<float>(rate * 6); var gate = new object();
+        using var src = new CaptureSource(mic);
+        src.Frames += (b, n) => { lock (gate) for (int i = 0; i < n; i++) rec.Add((b[2 * i] + b[2 * i + 1]) * 0.5f); };
+        src.Start(); Thread.Sleep(300);
+        using var o = new NAudio.Wave.WasapiOut(render, AudioClientShareMode.Shared, true, 100);
+        o.Init(ws); o.Play();
+        Thread.Sleep((int)(1000 * (0.5 + Pairs * PairGap + 0.3)) + 500);
+        float[] x; lock (gate) x = rec.ToArray();
+        return Analyze(x, src.Rate);
     }
 
     // 믿을 수 있는 측정의 기준. 2026-12-21~22 실제 측정에서 정상일 때 시험음/잡음 354~1437배, 흔들림 0.02~0.12ms,

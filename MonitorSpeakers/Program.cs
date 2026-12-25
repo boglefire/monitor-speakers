@@ -12,7 +12,6 @@ static class Program
         if (args.Length >= 1 && args[0] == "--probe") return SelfTest.LiveProbe(args);
         if (args.Length >= 1 && args[0] == "--autosync") return SelfTest.AutoSyncTest(args);
         if (args.Length >= 1 && args[0] == "--latency") return SelfTest.Latency(args);
-        if (args.Length >= 1 && args[0] == "--restarts") return SelfTest.Restarts(args);
         if (args.Length >= 1 && args[0] == "--stability") return SelfTest.Stability(args);
         if (args.Length >= 2 && args[0] == "--drift") return SelfTest.Drift(args);
         if (args.Length >= 2 && args[0] == "--repeat") return SelfTest.Repeat(args);
@@ -20,6 +19,10 @@ static class Program
         if (args.Length >= 1 && args[0] == "--split") return SelfTest.Split(args);
         if (args.Length >= 1 && args[0] == "--cable") return SelfTest.CableDelay(args);
         if (args.Length >= 1 && args[0] == "--latency-matrix") return SelfTest.LatencyMatrix(args);
+        if (args.Length >= 2 && args[0] == "--starts") return SelfTest.Starts(args);
+        if (args.Length >= 2 && args[0] == "--hold") return SelfTest.Hold(args);
+        if (args.Length >= 2 && args[0] == "--watch") return SelfTest.Watch(args);
+        if (args.Length >= 1 && args[0] == "--load") return SelfTest.Load(args);
         if (args.Length >= 1 && args[0] == "--list") return SelfTest.ListDevices();
 
         using var mutex = new Mutex(true, @"Local\MonitorSpeakers.Single", out bool first);

@@ -324,6 +324,11 @@ public sealed class TrayApp : ApplicationContext
             TryStart();
             if (engine == null) nextTry = DateTime.Now.AddSeconds(3);
         }
+        if (engine != null)
+        {
+            while (engine.Notes.TryDequeue(out var note)) Log.Write(note);
+            if (engine.SettingsDirty) { engine.SettingsDirty = false; s.Save(); }
+        }
         if (engine != null && vol != null)
         {
             try

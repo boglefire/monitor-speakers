@@ -238,10 +238,9 @@ public sealed class SyncForm : Form
                 if (!cb.DroppedDown) ShowCurrent(cb);
             autostart.Checked = TrayApp.IsAutostart();
             var e = app.CurrentEngine;
-            // 글자가 바뀔 때만 다시 그린다(깜빡임 방지). 속도 보정은 0.01% 단위면 충분하다.
-            static string Pct(double v) { var x = Math.Round(v * 100, 2); return x == 0 ? "0.00%" : $"{x:+0.00;-0.00}%"; }
+            // 글자가 바뀔 때만 다시 그린다(깜빡임 방지).
             var st = e == null ? "엔진 정지" :
-                $"지연 왼쪽 {e.Left.TargetMs:0.0} · 오른쪽 {e.Right.TargetMs:0.0} ms    속도 보정 {Pct(e.Left.Adjust)} / {Pct(e.Right.Adjust)}    끊김 {e.Left.Underruns + e.Right.Underruns}회";
+                $"지연 왼쪽 {e.Left.TargetMs:0.0} · 오른쪽 {e.Right.TargetMs:0.0} ms    좌우 어긋남 {Math.Abs(e.Left.ErrMs - e.Right.ErrMs):0.0} ms    끊김 {e.Left.Underruns + e.Right.Underruns}회";
             if (stats.Text != st) stats.Text = st;
             if (clickOn && e != null) e.TestClick = true;
         }

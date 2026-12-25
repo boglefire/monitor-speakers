@@ -15,6 +15,29 @@ public interface ISource : IDisposable
     void Start();
 }
 
+/// <summary>
+/// 소리 스레드를 Windows의 '전문 오디오' 등급(MMCSS)으로 올린다. 일반 등급이면 다른 프로그램이 CPU를 많이 쓸 때
+/// 스레드가 최대 70ms까지 늦게 깨어나 소리가 끊기고 좌우 시간차가 수십 ms까지 벌어졌다(2026-12-25 측정).
+/// </summary>
+static class AudioThread
+{
+    [ThreadStatic] static bool done;
+    public static bool Enabled = true; // 시험에서 끄고 비교할 수 있게 함
+    public static void Boost()
+    {
+        if (done) return;
+        done = true;
+        if (!Enabled) return;
+        uint idx = 0;
+        if (AvSetMmThreadCharacteristicsW("Pro Audio", ref idx) == IntPtr.Zero)
+        {
+            Log.Write("audio thread boost failed: " + Marshal.GetLastWin32Error());
+            Thread.CurrentThread.Priority = ThreadPriority.Highest;
+        }
+    }
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint index);
+}
+
 /// <summary>가상 장치의 녹음 쪽(예: CABLE Output)에서 받는다.</summary>
 public sealed class CaptureSource : ISource
 {
@@ -39,6 +62,7 @@ public sealed class CaptureSource : ISource
 
     void OnData(object? s, WaveInEventArgs e)
     {
+        AudioThread.Boost();
         int ch = fmt.Channels, bps = fmt.BitsPerSample / 8;
         int frames = e.BytesRecorded / (ch * bps);
         if (frames == 0) return;
@@ -117,8 +141,31 @@ public sealed class GeneratorSource : ISource
 }
 
 /// <summary>
-/// 출력 장치 하나. 입력 프레임을 링 버퍼에 쌓고, 장치 시계에 맞춰 아주 조금씩 빠르게/느리게 다시 샘플링해
-/// 버퍼 양을 목표값(기본 버퍼 + 싱크 지연)으로 유지한다. 두 장치 시계가 미세하게 달라도 시간이 벌어지지 않는다.
+/// 두 출력이 함께 쓰는 입력 시간표: '어느 시각에 입력이 몇 번째 프레임까지 와 있는가'. 입력 묶음이 조금 늦거나 빨리 와도
+/// 천천히 평균 내어 흔들리지 않게 한다. 두 출력이 같은 시간표를 기준으로 삼으므로 여기의 오차는 좌우 시간차가 되지 않는다.
+/// </summary>
+public sealed class SourceClock(int rate)
+{
+    double refEma = double.NaN; int n; int off;
+    public static double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+    /// <summary>프레임 번호 - 시각*속도. 아직 모르면 NaN.</summary>
+    public double Ref => Volatile.Read(ref n) < 20 ? double.NaN : Volatile.Read(ref refEma);
+    public void Update(long framesWritten)
+    {
+        double raw = framesWritten - Now * rate;
+        // 입력이 끊겼다 이어진 경우(20ms 넘게 계속 어긋남): 새 시간표로 갈아탄다
+        if (n > 0 && Math.Abs(raw - refEma) > rate * 0.020) { if (++off >= 20) { Volatile.Write(ref refEma, raw); n = 1; off = 0; } return; }
+        off = 0;
+        double k = n == 0 ? 1 : Math.Max(0.005, 1.0 / (n + 1)); // 처음엔 빨리, 나중엔 약 2초 평균
+        Volatile.Write(ref refEma, n == 0 ? raw : refEma + (raw - refEma) * k);
+        Volatile.Write(ref n, Math.Min(n + 1, 1_000_000));
+    }
+}
+
+/// <summary>
+/// 출력 장치 하나. 입력 프레임을 링 버퍼에 쌓고, '지금 스피커로 나가는 소리가 입력보다 얼마나 늦는가'(링 버퍼 + Windows 출력 대기열)를
+/// 장치 시계로 재서 목표 지연에 맞춘다. 평소에는 아주 조금 빠르게/느리게 재생해 맞추고, 켤 때나 끊긴 뒤에는 정확한 위치로 바로 옮긴다.
+/// 두 출력이 같은 입력 시간표에 맞추므로 대기열 크기가 달라져도 좌우 시간차는 설정한 싱크 값으로 유지된다.
 /// </summary>
 public sealed class OutputChannel : IWaveProvider
 {
@@ -126,124 +173,191 @@ public sealed class OutputChannel : IWaveProvider
     public string Name { get; }
     readonly int srcRate, outCh;
     readonly float[] ring; readonly int cap; // frames
-    int w, r; long avail; // frames (guarded by gate)
-    double frac;
+    long wAbs, rAbs; double frac; // 지금까지 쓴/읽은 입력 프레임 번호 (guarded by gate)
     readonly object gate = new();
+    readonly SourceClock clock;
 
     /// <summary>(L, R) → 이 장치의 왼쪽/오른쪽 스피커 값.</summary>
     public Func<float, float, (float, float)> Map = (l, r) => (l, r);
     public volatile float Gain = 1f;
     float curGain = 1f;
-    double targetFrames, fillEma, pendingShift; bool primed;
-    public double TargetMs { set { lock (gate) { double t = value / 1000.0 * srcRate; if (primed) pendingShift += t - targetFrames; targetFrames = t; } } get => targetFrames * 1000.0 / srcRate; }
-    public double FillMs { get { lock (gate) return avail * 1000.0 / srcRate; } }
-    /// <summary>평균 버퍼 양이 목표에서 벗어난 정도(ms). 두 출력의 이 값 차이가 그대로 싱크 오차가 된다.</summary>
-    public double ErrMs { get { lock (gate) return primed ? (fillEma - targetFrames) * 1000.0 / srcRate : 0; } }
+
+    double extraMs, baseMs = double.NaN;
+    /// <summary>이 출력만 더 늦추는 양(ms). 좌우 싱크.</summary>
+    public double ExtraMs { get => Volatile.Read(ref extraMs); set => Volatile.Write(ref extraMs, value); }
+    /// <summary>두 출력에 똑같이 주는 전체 지연(ms). 엔진이 정한다. NaN이면 아직 소리를 내지 않는다.</summary>
+    public double BaseMs { get => Volatile.Read(ref baseMs); set => Volatile.Write(ref baseMs, value); }
+    /// <summary>입력에서 스피커까지 목표 지연(ms).</summary>
+    public double TargetMs => double.IsNaN(BaseMs) ? 0 : BaseMs + ExtraMs;
+    double appliedTarget = double.NaN; // 마지막 Read에서 쓴 목표(프레임)
+
+    public double FillMs { get { lock (gate) return (wAbs - rAbs) * 1000.0 / srcRate; } }
+    double errEma, errMs;
+    /// <summary>실제 지연이 목표에서 벗어난 정도(ms). 두 출력의 이 값 차이가 그대로 싱크 오차가 된다.</summary>
+    public double ErrMs => Volatile.Read(ref errMs);
     /// <summary>속도 보정의 세기(초당 비율). 시험용으로 바꿀 수 있다.</summary>
-    public static double Kp = 0.2;
+    public static double Kp = 0.5;
     public double Adjust { get; private set; }
     public int Underruns { get; private set; }
+    /// <summary>1ms 넘게 어긋나 읽는 위치를 바로 옮긴 횟수(싱크 값을 바꾼 것은 세지 않음).</summary>
     public int HardCorrections { get; private set; }
-    /// <summary>Windows 출력 버퍼에 쌓여 아직 재생되지 않은 양(ms). 시작할 때마다 달라져 싱크를 흔들므로 재서 보정한다.</summary>
+
+    /// <summary>장치가 지금까지 재생한 양(바이트).</summary>
     public Func<long>? PositionBytes;
     long bytesOut; double qEma; int qN;
-    public double QueuedMs => qEma;
-    public bool QueuedReady => qN > 150;
+    /// <summary>Windows 출력 대기열에 있어 아직 재생되지 않은 양(ms).</summary>
+    public double QueuedMs => Volatile.Read(ref qEma);
+    public bool QueuedReady => Volatile.Read(ref qN) >= 15;
 
-    public OutputChannel(string name, int srcRate, int outRate, int outChannels)
+    /// <summary>지금 스피커로 나가는 소리의 입력 프레임 번호 - 시각*속도(프레임). 두 출력의 차이 = 실제로 나가는 소리의 시간차.</summary>
+    public double PlayRef { get; private set; } = double.NaN;
+    /// <summary>출력 스레드가 불린 간격 중 가장 긴 것(ms). 읽으면 0으로 돌아간다.</summary>
+    public double MaxReadGapMs { get { var v = maxGap; maxGap = 0; return v; } }
+    double maxGap, lastRead;
+
+    /// <summary>처음 몇 번 끊긴 순간의 상태(진단용).</summary>
+    public string UnderrunInfo = "";
+    bool primed; int settle, bad;
+    // 읽는 위치를 옮길 때 '틱' 소리가 나지 않게 옛 위치와 새 위치의 소리를 짧게 겹친다
+    long oldAbs; double oldFrac; int fade; readonly int fadeLen;
+
+    public OutputChannel(string name, int srcRate, int outRate, int outChannels, SourceClock clock, double periodMs = 10)
     {
-        Name = name; this.srcRate = srcRate; outCh = outChannels;
+        Name = name; this.srcRate = srcRate; outCh = outChannels; this.clock = clock; this.periodMs = periodMs;
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(outRate, outChannels);
         cap = srcRate * 2; ring = new float[cap * 2];
+        fadeLen = outRate / 200; // 5ms
     }
 
-    long lastWriteTicks;
     public void Write(float[] src, int frames)
     {
         lock (gate)
         {
-            lastWriteTicks = Stopwatch.GetTimestamp();
             for (int i = 0; i < frames; i++)
             {
+                int w = (int)((wAbs + i) % cap);
                 ring[2 * w] = src[2 * i]; ring[2 * w + 1] = src[2 * i + 1];
-                w = (w + 1) % cap;
             }
-            avail += frames;
-            if (avail > cap - 16) { long drop = avail - (long)targetFrames; r = (int)((r + drop) % cap); avail -= drop; HardCorrections++; }
+            wAbs += frames;
         }
+    }
+
+    (float, float) Sample(long abs, float t)
+    {
+        int r = (int)(abs % cap), r1 = (r + 1) % cap;
+        float l = ring[2 * r] + (ring[2 * r1] - ring[2 * r]) * t;
+        float rr = ring[2 * r + 1] + (ring[2 * r1 + 1] - ring[2 * r + 1]) * t;
+        return Map(l, rr);
+    }
+
+    /// <summary>
+    /// 이 장치 대기열의 기준값(ms). Windows가 알려 주는 재생 위치는 켤 때마다 ±0.35ms쯤 제멋대로 어긋나지만, 실제 소리는
+    /// 버퍼를 채우라는 신호가 온 때부터 늘 같은 시간 뒤에 나온다(2026-12-25 마이크로 확인). 그래서 잰 대기열은
+    /// '기준값에서 출력 주기(10ms) 몇 개만큼 달라졌는가'를 아는 데만 쓴다. 엔진이 정해 주기 전(0)에는 소리를 내지 않는다.
+    /// </summary>
+    public double QueueRefMs
+    {
+        get => Volatile.Read(ref queueRef);
+        set { Volatile.Write(ref periods, (int)Math.Round((QueuedMs - value) / periodMs)); Volatile.Write(ref queueRef, value); }
+    }
+    /// <summary>잰 대기열이 기준값 + 주기 몇 개에서 벗어난 정도(ms). 크면 기준값이 이 장치와 맞지 않는 것이다.</summary>
+    public double ResidueMs(double reference) { double d = (QueuedMs - reference) / periodMs; return Math.Abs(d - Math.Round(d)) * periodMs; }
+    double queueRef;
+    /// <summary>실제로 쓰는 대기열 길이(ms).</summary>
+    public double QueueUsedMs => queueRef + Volatile.Read(ref periods) * periodMs;
+    int periods, periodBad; readonly double periodMs;
+
+    /// <summary>대기열을 재서 QueuedMs와 주기 수를 새로 고친다. 아직 모르면 false.</summary>
+    bool UpdateQueue()
+    {
+        if (PositionBytes == null || bytesOut == 0) return false;
+        try
+        {
+            double t0 = SourceClock.Now; long pos = PositionBytes(); double t1 = SourceClock.Now;
+            if (pos <= 0) return false;
+            if (t1 - t0 > 0.0005) return QueuedReady; // 재는 도중 방해받음
+            double q = Math.Max(0, bytesOut - pos) * 1000.0 / WaveFormat.BlockAlign / WaveFormat.SampleRate;
+            qEma = qN == 0 ? q : qEma + (q - qEma) * 0.05; if (qN < 1000) Volatile.Write(ref qN, qN + 1);
+            if (!QueuedReady || queueRef == 0) return false;
+            // 끊김 등으로 대기열이 주기 단위로 달라지면 0.05초 안에 알아챈다
+            int p = (int)Math.Round((q - queueRef) / periodMs);
+            if (p == periods) periodBad = 0;
+            else if (++periodBad >= 5 || !primed) { Volatile.Write(ref periods, p); periodBad = 0; qEma = q; }
+            return true;
+        }
+        catch { return false; }
     }
 
     public int Read(Span<byte> buffer)
     {
-        if (PositionBytes != null)
-        {
-            try
-            {
-                long pos = PositionBytes();
-                if (pos >= 0 && bytesOut > 0)
-                {
-                    double q = (bytesOut - pos) / (double)WaveFormat.BlockAlign / WaveFormat.SampleRate * 1000;
-                    qEma = qN == 0 ? q : qEma + (q - qEma) * 0.02; qN++;
-                }
-            }
-            catch { }
-        }
+        AudioThread.Boost();
+        double now = SourceClock.Now;
+        if (lastRead != 0) maxGap = Math.Max(maxGap, (now - lastRead) * 1000);
+        lastRead = now;
+        bool ready = UpdateQueue();
         bytesOut += buffer.Length;
         var outF = MemoryMarshal.Cast<byte, float>(buffer);
         int frames = outF.Length / outCh;
         double nominal = (double)srcRate / WaveFormat.SampleRate;
         float g0 = curGain, g1 = Gain; curGain = g1;
+        double target = TargetMs / 1000 * srcRate, src = clock.Ref;
         lock (gate)
         {
-            // 처음이거나 바닥났으면 목표치만큼 모일 때까지 무음
+            bool known = ready && !double.IsNaN(src) && target > 0;
+            // 지금 채우는 첫 샘플이 스피커로 나갈 시각에 맞는, 읽어야 할 입력 위치
+            double ideal = known ? src + (now + QueueUsedMs / 1000) * srcRate - target : 0;
             if (!primed)
             {
-                if (avail >= targetFrames) { primed = true; fillEma = avail - frac + srcRate * 0.005; }
-                else { outF.Clear(); return buffer.Length; }
+                // 켤 때·끊긴 뒤: 제자리에서 바로 시작한다. 아직 입력이 모자라면 무음으로 기다린다.
+                if (!known || ideal < 1 || ideal < wAbs - cap + srcRate / 10 || ideal + frames * nominal + 2 > wAbs) { outF.Clear(); return buffer.Length; }
+                rAbs = (long)ideal; frac = ideal - rAbs;
+                primed = true; errEma = 0; settle = 0; bad = 0; fade = 0; appliedTarget = target; PlayRef = double.NaN;
             }
-            // 실제 지연 = 쌓인 양 + 마지막 입력 이후 흐른 시간. 입력·출력 박자가 엇갈려도 값이 흔들리지 않는다.
-            double since = (Stopwatch.GetTimestamp() - lastWriteTicks) / (double)Stopwatch.Frequency * srcRate;
-            fillEma += ((avail - frac + Math.Min(since, srcRate * 0.05)) - fillEma) * 0.05; // 약 0.2초 평균 (입력 묶음 단위의 톱니 모양을 걸러 냄)
-            double err = fillEma - targetFrames;
-            // 싱크 값을 바꾼 직후나 크게 어긋났을 때: 읽는 위치를 옮겨 한 번에 맞춘다.
-            // 늦춰야 하면 이미 지나간 소리를 조금 되돌려 읽으므로 무음 구간이 생기지 않는다.
-            // 싱크 값을 바꾸면 바뀐 양만큼 정확히(소수 샘플까지) 읽는 위치를 옮긴다.
-            // 크게 어긋났을 때(40ms 이상)는 평균 버퍼 양 기준으로 다시 맞춘다.
-            // 늦춰야 하면 이미 지나간 소리를 조금 되돌려 읽으므로 무음 구간이 생기지 않는다.
-            double want = 0;
-            if (pendingShift != 0) { want = -pendingShift; pendingShift = 0; }
-            else if (Math.Abs(err) > srcRate * 0.040) want = err;
-            if (want != 0)
+            double shift = 0;
+            // 싱크 값을 바꿨으면 바뀐 양만큼 정확히 옮긴다
+            if (target > 0 && target != appliedTarget) { shift = appliedTarget - target; appliedTarget = target; }
+            if (known)
             {
-                long maxBack = cap - avail - srcRate / 10;
-                if (want < -maxBack) want = -maxBack;
-                if (want > avail - 3) want = avail - 3;
-                double total = frac + want;
-                long shift = (long)Math.Floor(total);
-                frac = total - shift;
-                r = (int)(((r + shift) % cap + cap) % cap);
-                avail -= shift; fillEma -= want;
-                HardCorrections++; err = fillEma - targetFrames;
+                double pos = rAbs + frac;
+                double err = ideal - (pos + shift); // +: 늦음(앞으로 가야 함)
+                settle++;
+                errEma += (err - errEma) * Math.Max(0.03, 1.0 / settle); // 약 0.3초 평균
+                bad = Math.Abs(errEma) > srcRate * 0.001 ? bad + 1 : 0;
+                if (bad >= 10) { shift += errEma; errEma = 0; settle = 0; bad = 0; HardCorrections++; }
+                double pr = pos + shift - (now + QueueUsedMs / 1000) * srcRate;
+                PlayRef = double.IsNaN(PlayRef) || Math.Abs(pr - PlayRef) > srcRate * 0.001 ? pr : PlayRef + (pr - PlayRef) * 0.1;
+                Volatile.Write(ref errMs, errEma * 1000 / srcRate);
             }
-            // 오차 5ms → 0.1% 속도 보정(귀로 구별되지 않는 수준). 최대 ±0.5%
-            double adj = Math.Clamp(err / srcRate * Kp, -0.005, 0.005);
+            if (shift != 0)
+            {
+                double p = Math.Clamp(rAbs + frac + shift, Math.Max(0, wAbs - cap + srcRate / 10), Math.Max(0, wAbs - 3));
+                oldAbs = rAbs; oldFrac = frac; fade = fadeLen;
+                rAbs = (long)p; frac = p - rAbs;
+            }
+            // 오차 1ms → 0.05% 속도 보정(귀로 구별되지 않는 수준). 최대 ±0.2%
+            double adj = Math.Clamp(errEma / srcRate * Kp, -0.002, 0.002);
             Adjust = adj;
             double step = nominal * (1 + adj);
             for (int i = 0; i < frames; i++)
             {
-                if (avail < 2) { Underruns++; primed = false; for (int k = i * outCh; k < outF.Length; k++) outF[k] = 0; break; }
-                int r1 = (r + 1) % cap;
-                float t = (float)frac;
-                float l = ring[2 * r] + (ring[2 * r1] - ring[2 * r]) * t;
-                float rr = ring[2 * r + 1] + (ring[2 * r1 + 1] - ring[2 * r + 1]) * t;
+                if (wAbs - rAbs < 2) { if (Underruns < 3) UnderrunInfo += $"[입력 {(src + now * srcRate - wAbs) * 1000 / srcRate:0.0}ms 늦음, 목표 {TargetMs:0.0}, 대기열 {qEma:0.0}] "; Underruns++; primed = false; outF[(i * outCh)..].Clear(); break; }
+                var (a, b) = Sample(rAbs, (float)frac);
+                if (fade > 0)
+                {
+                    if (wAbs - oldAbs >= 2)
+                    {
+                        var (oa, ob) = Sample(oldAbs, (float)oldFrac);
+                        float k = (float)fade / fadeLen; a += (oa - a) * k; b += (ob - b) * k;
+                    }
+                    fade--; oldFrac += step; while (oldFrac >= 1) { oldFrac -= 1; oldAbs++; }
+                }
                 float g = g0 + (g1 - g0) * i / frames;
-                var (a, b) = Map(l, rr);
                 int o = i * outCh;
                 outF[o] = a * g;
                 if (outCh > 1) outF[o + 1] = b * g;
                 for (int k = 2; k < outCh; k++) outF[o + k] = 0;
                 frac += step;
-                while (frac >= 1) { frac -= 1; r = r1; r1 = (r + 1) % cap; avail--; }
+                while (frac >= 1) { frac -= 1; rAbs++; }
             }
         }
         return buffer.Length;
@@ -257,6 +371,8 @@ public sealed class Engine : IDisposable
     public OutputChannel Left { get; }
     public OutputChannel Right { get; }
     readonly WasapiOut outL, outR;
+    readonly SourceClock clock;
+    double bufferMs;
     public volatile bool Failed;
     public string? FailReason;
     public volatile bool TestClick;
@@ -297,8 +413,10 @@ public sealed class Engine : IDisposable
     public Engine(ISource source, MMDevice left, MMDevice right, Settings s)
     {
         Source = source;
-        Left = Make(left, source.Rate, s.OutputLatencyMs, out outL);
-        Right = Make(right, source.Rate, s.OutputLatencyMs, out outR);
+        clock = new SourceClock(source.Rate);
+        Left = Make(left, source.Rate, s.OutputLatencyMs, clock, out outL);
+        Right = Make(right, source.Rate, s.OutputLatencyMs, clock, out outR);
+        settings = s; leftId = left.ID; rightId = right.ID;
         Apply(s);
         source.Frames += OnFrames;
         source.Stopped += ex => { if (ex != null) Fail("입력 장치 멈춤: " + ex.Message); };
@@ -306,10 +424,10 @@ public sealed class Engine : IDisposable
         outR.PlaybackStopped += (_, e) => { if (e.Exception != null) Fail("오른쪽 출력 멈춤: " + e.Exception.Message); };
     }
 
-    static OutputChannel Make(MMDevice dev, int srcRate, int latMs, out WasapiOut w)
+    static OutputChannel Make(MMDevice dev, int srcRate, int latMs, SourceClock clock, out WasapiOut w)
     {
         var mix = dev.AudioClient.MixFormat;
-        var ch = new OutputChannel(dev.FriendlyName, srcRate, mix.SampleRate, mix.Channels);
+        var ch = new OutputChannel(dev.FriendlyName, srcRate, mix.SampleRate, mix.Channels, clock, dev.AudioClient.DefaultDevicePeriod / 10000.0);
         w = new WasapiOut(dev, AudioClientShareMode.Shared, true, latMs);
         w.Init(ch);
         var wo = w; ch.PositionBytes = () => wo.GetPosition();
@@ -331,26 +449,55 @@ public sealed class Engine : IDisposable
             Left.Map = (l, r) => (l, r);
             Right.Map = (l, r) => (l, r);
         }
-        last = s;
-        Left.TargetMs = s.BufferMs + Math.Max(0, s.SyncMs) + CompL;
-        Right.TargetMs = s.BufferMs + Math.Max(0, -s.SyncMs) + CompR;
+        Left.ExtraMs = Math.Max(0, s.SyncMs);
+        Right.ExtraMs = Math.Max(0, -s.SyncMs);
+        if (bufferMs != s.BufferMs) { bufferMs = s.BufferMs; if (!double.IsNaN(baseMs)) SetBase(); }
     }
 
-    Settings? last;
-    public bool CompensationEnabled = false; // 시험 결과(재시작 5회) 보정 없이도 ±0.1ms로 안정, 보정은 오히려 흔들림을 키워 꺼 둠
-    /// <summary>두 출력의 Windows 버퍼 차이를 메우는 추가 지연(ms).</summary>
-    public double CompL { get; private set; }
-    public double CompR { get; private set; }
-    /// <summary>두 출력의 버퍼 차이를 재서 링 버퍼 목표에 반영한다. 주기적으로 불러도 된다(0.1ms 넘게 바뀔 때만 적용).</summary>
-    public void Compensate()
+    readonly Settings settings; readonly string leftId, rightId;
+    double baseMs = double.NaN; int lastUnder; double raisedAt;
+    /// <summary>저장할 값(대기열 기준값, 늘린 여유)이 바뀌었으면 true. 화면 쪽에서 저장하고 false로 돌린다.</summary>
+    public volatile bool SettingsDirty;
+    /// <summary>스스로 바꾼 것을 기록에 남길 문장. 소리 스레드에서 파일을 쓰지 않으려고 화면 쪽이 가져가 쓴다.</summary>
+    public readonly System.Collections.Concurrent.ConcurrentQueue<string> Notes = new();
+
+    /// <summary>
+    /// 두 출력의 대기열 기준값을 정한다. 저장된 값이 맞으면 그대로 써서 켤 때마다 좌우 시간차가 같게 하고,
+    /// 처음이거나 드라이버가 바뀌어 맞지 않으면 새로 정한다(같은 종류로 보이면 두 출력에 같은 값).
+    /// </summary>
+    void InitQueueRefs()
     {
-        if (!CompensationEnabled || last == null || !Left.QueuedReady || !Right.QueuedReady) return;
-        double ql = Left.QueuedMs, qr = Right.QueuedMs, m = Math.Max(ql, qr);
-        double cl = m - ql, cr = m - qr;
-        if (Math.Abs(cl - CompL) < 0.1 && Math.Abs(cr - CompR) < 0.1) return;
-        CompL = cl; CompR = cr;
-        Log.Write($"output buffer compensation: queued L {ql:0.00} R {qr:0.00} ms -> extra L {cl:0.00} R {cr:0.00} ms");
-        Apply(last);
+        double l = settings.QueueRefs.GetValueOrDefault(leftId), r = settings.QueueRefs.GetValueOrDefault(rightId);
+        if (l <= 0 || r <= 0 || Left.ResidueMs(l) > 2.5 || Right.ResidueMs(r) > 2.5)
+        {
+            l = Left.QueuedMs; r = Right.QueuedMs;
+            if (Math.Abs(l - r) < 1) l = r = (l + r) / 2;
+            l = Math.Round(l, 2); r = Math.Round(r, 2);
+            settings.QueueRefs = new(settings.QueueRefs) { [leftId] = l, [rightId] = r };
+            SettingsDirty = true;
+            Notes.Enqueue($"queue reference L {l:0.00} R {r:0.00} ms");
+        }
+        Left.QueueRefMs = l; Right.QueueRefMs = r;
+    }
+    void SetBase()
+    {
+        // 두 출력 가운데 대기열이 긴 쪽에 맞춘다. 두 출력에 늘 같은 값을 주므로 좌우 시간차에는 영향이 없다.
+        baseMs = bufferMs + settings.AutoBufferMs + Math.Max(Left.QueueUsedMs, Right.QueueUsedMs);
+        Left.BaseMs = baseMs; Right.BaseMs = baseMs;
+    }
+    /// <summary>전체 지연을 정한다. 입력이 올 때마다 부른다. 소리가 끊겼을 때만 다시 정한다.</summary>
+    void UpdateBase()
+    {
+        if (!Left.QueuedReady || !Right.QueuedReady) return;
+        int u = Left.Underruns + Right.Underruns;
+        if (double.IsNaN(baseMs)) { InitQueueRefs(); SetBase(); lastUnder = u; return; }
+        if (u == lastUnder || SourceClock.Now - raisedAt < 0.5) return;
+        lastUnder = u; raisedAt = SourceClock.Now;
+        double need = bufferMs + settings.AutoBufferMs + Math.Max(Left.QueueUsedMs, Right.QueueUsedMs);
+        // 대기열이 길어진 탓이면 그만큼, 아니면 여유를 5ms 늘린다(최대 30ms). 늘린 여유는 저장해 다음에도 쓴다.
+        if (need <= baseMs + 4 && settings.AutoBufferMs < 30) { settings.AutoBufferMs += 5; SettingsDirty = true; }
+        SetBase();
+        Notes.Enqueue($"dropout {u}: base delay {baseMs:0.0} ms, auto buffer {settings.AutoBufferMs} ms, queue L {Left.QueuedMs:0.0} R {Right.QueuedMs:0.0}, 왼쪽 {Left.UnderrunInfo} 오른쪽 {Right.UnderrunInfo}");
     }
 
     void OnFrames(float[] b, int n)
@@ -369,6 +516,8 @@ public sealed class Engine : IDisposable
             }
         }
         long pos = clickCounter;
+        clock.Update(pos + n);
+        UpdateBase();
         lock (injGate)
         {
             if (sched.Count > 0)

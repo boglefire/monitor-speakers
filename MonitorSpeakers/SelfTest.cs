@@ -550,24 +550,111 @@ static class SelfTest
         catch (Exception ex) { Log.Write("error: " + ex); return 1; }
     }
 
-    /// <summary>엔진을 여러 번 새로 시작하며 싱크 차이를 마이크로 잰다(적용 안 함). 인자: 횟수 comp(1/0). 앱은 꺼 둔다. 결과 restarts.txt.</summary>
-    public static int Restarts(string[] args)
+    /// <summary>
+    /// 컴퓨터가 바쁠 때 좌우 시간차가 얼마나 흔들리는지 잰다(앱은 꺼 둔다). 인자: 구간 초, mic(마이크로도 잼).
+    /// 한가함 → CPU 전부 사용 → 한가함 순서. 설정한 싱크 값에서 벗어난 양을 보여 준다. 결과 load.txt.
+    /// </summary>
+    public static int Load(string[] args)
     {
-        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "restarts.txt");
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "load.txt");
         File.WriteAllText(Log.FilePath, "");
         try
         {
-            var s = Settings.Load();
-            int n = int.Parse(args[1]); bool comp = args.Length > 2 && args[2] == "1";
-            var mic = AutoSync.DefaultMic()!;
-            for (int i = 0; i < n; i++)
+            var s = Settings.Load(); int secs = args.Length > 1 ? int.Parse(args[1]) : 20; bool useMic = args.Contains("mic"); AudioThread.Enabled = !args.Contains("noboost");
+            var mic = useMic ? AutoSync.DefaultMic() : null;
+            using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+            eng.Left.Gain = s.LeftTrim; eng.Right.Gain = s.RightTrim;
+            eng.Start(); Thread.Sleep(5000);
+            // 측정 스레드가 부하에 밀리지 않도록 이 스레드만 우선순위를 높인다
+            Thread.CurrentThread.Priority = ThreadPriority.Highest;
+            foreach (var busy in new[] { false, true, false })
+            {
+                bool run = true; var ths = new List<Thread>();
+                if (busy) for (int i = 0; i < Environment.ProcessorCount * 2; i++) { var th = new Thread(() => { double z = 1; while (Volatile.Read(ref run)) z = Math.Sqrt(z + 1); }) { IsBackground = true }; th.Start(); ths.Add(th); }
+                Thread.Sleep(1000); _ = eng.Left.MaxReadGapMs; _ = eng.Right.MaxReadGapMs;
+                int u0 = eng.Left.Underruns + eng.Right.Underruns, h0 = eng.Left.HardCorrections + eng.Right.HardCorrections;
+                var d = new List<double>(); var ml = new List<string>();
+                var stop = DateTime.Now.AddSeconds(secs);
+                Thread? mt = null;
+                if (mic != null) { mt = new Thread(() => { while (DateTime.Now < stop) { var r = AutoSync.Measure(eng, mic); ml.Add($"{r.DeltaMs:+0.00;-0.00}(±{r.SpreadMs:0.00},x{r.Snr:0})"); } }) { IsBackground = true, Priority = ThreadPriority.Highest }; mt.Start(); }
+                while (DateTime.Now < stop) { Thread.Sleep(50); var v = (eng.Right.PlayRef - eng.Left.PlayRef) * 1000.0 / eng.Source.Rate - s.SyncMs; if (!double.IsNaN(v)) d.Add(v); }
+                mt?.Join();
+                Volatile.Write(ref run, false); foreach (var th in ths) th.Join();
+                var o = d.OrderBy(x => x).ToList();
+                Log.Write($"{(busy ? "CPU 바쁨" : "한가함  ")}: 좌우 시간차 오차 중앙 {o[o.Count / 2]:+0.000;-0.000} ms, 5~95% {o[o.Count / 20]:+0.000;-0.000}~{o[o.Count * 19 / 20]:+0.000;-0.000}, 최소~최대 {o[0]:+0.00;-0.00}~{o[^1]:+0.00;-0.00}, " +
+                          $"스레드 최대 지각 L {eng.Left.MaxReadGapMs:0.0} R {eng.Right.MaxReadGapMs:0.0} ms, 끊김 {eng.Left.Underruns + eng.Right.Underruns - u0}, 강제 보정 {eng.Left.HardCorrections + eng.Right.HardCorrections - h0}, 대기 L {eng.Left.QueuedMs:0.00} R {eng.Right.QueuedMs:0.00}" + (ml.Count > 0 ? "\n      마이크: " + string.Join(" ", ml) : ""));
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>
+    /// 엔진을 여러 번 새로 켜며(모니터가 꺼졌다 켜질 때와 같음) 좌우 시간차가 매번 같은지 잰다(앱은 꺼 둔다).
+    /// 인자: 횟수, mic(마이크로도 잼). 켠 뒤 0.7·2·5초의 오차를 보여 준다. 결과 starts.txt.
+    /// </summary>
+    public static int Starts(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "starts.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load(); int n = int.Parse(args[1]);
+            var mic = args.Contains("mic") ? AutoSync.DefaultMic() : null;
+            for (int i = 1; i <= n; i++)
             {
                 using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
-                eng.CompensationEnabled = comp;
                 eng.Left.Gain = s.LeftTrim; eng.Right.Gain = s.RightTrim;
-                eng.Start(); Thread.Sleep(2500); eng.Compensate(); Thread.Sleep(1000);
+                double Off() => (eng.Right.PlayRef - eng.Left.PlayRef) * 1000.0 / eng.Source.Rate - s.SyncMs;
+                eng.Start(); Thread.Sleep(700); double a = Off(); Thread.Sleep(1300); double b = Off(); Thread.Sleep(mic != null ? 500 : 1000);
+                while (eng.Notes.TryDequeue(out var note)) Log.Write("  " + note);
+                if (eng.Left.Underruns + eng.Right.Underruns > 0) Log.Write("  끊김: " + eng.Left.UnderrunInfo + eng.Right.UnderrunInfo);
+                string m = "";
+                if (mic != null) { var r = AutoSync.Measure(eng, mic); m = $", 마이크 {r.DeltaMs:+0.000;-0.000} (±{r.SpreadMs:0.00}, x{r.Snr:0})"; }
+                Log.Write($"{i}번째 시작: 오차 0.7초 {a:+0.000;-0.000}, 2초 {b:+0.000;-0.000}, 끝 {Off():+0.000;-0.000} ms, 대기 L {eng.Left.QueuedMs:0.00} R {eng.Right.QueuedMs:0.00}, 끊김 {eng.Left.Underruns + eng.Right.Underruns}{m}");
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>켜 둔 채로 좌우 시간차가 시간이 지나며 움직이는지 마이크로 잰다(앱은 꺼 둔다). 인자: 횟수(한 번에 약 5초), 사이 쉬는 초. 결과 hold.txt.</summary>
+    public static int Hold(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "hold.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load(); int n = int.Parse(args[1]); int gap = args.Length > 2 ? int.Parse(args[2]) : 0;
+            var mic = AutoSync.DefaultMic()!;
+            using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+            eng.Left.Gain = s.LeftTrim; eng.Right.Gain = s.RightTrim;
+            eng.Start(); Thread.Sleep(2500);
+            for (int i = 1; i <= n; i++)
+            {
                 var r = AutoSync.Measure(eng, mic);
-                Log.Write($"#{i + 1} comp={comp}: 남은 싱크 차이 {r.DeltaMs:+0.00;-0.00} ms (흔들림 {r.SpreadMs:0.00}), 크기 차이 {r.LevelDb:+0.00;-0.00} dB, 출력 버퍼 L {eng.Left.QueuedMs:0.00} R {eng.Right.QueuedMs:0.00} ms, 보정 L {eng.CompL:0.00} R {eng.CompR:0.00}");
+                Log.Write($"{i}회: 마이크 {r.DeltaMs:+0.000;-0.000} (±{r.SpreadMs:0.00}, x{r.Snr:0}), 프로그램 계산 {(eng.Right.PlayRef - eng.Left.PlayRef) * 1000.0 / eng.Source.Rate - s.SyncMs:+0.000;-0.000}, 대기 L {eng.Left.QueuedMs:0.00} R {eng.Right.QueuedMs:0.00}, 끊김 {eng.Left.Underruns + eng.Right.Underruns} 보정 {eng.Left.HardCorrections + eng.Right.HardCorrections}, 속도 {eng.Left.Adjust * 100:+0.000;-0.000}/{eng.Right.Adjust * 100:+0.000;-0.000}%");
+                Thread.Sleep(gap * 1000);
+            }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    /// <summary>켜져 있는 앱의 좌우 시간차를 마이크로 지켜본다(앱을 켠 채 실행). 인자: 횟수, 사이 쉬는 초. 결과 watch.txt.</summary>
+    public static int Watch(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "watch.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load(); int n = int.Parse(args[1]), gap = args.Length > 2 ? int.Parse(args[2]) : 60;
+            var mic = AutoSync.DefaultMic()!;
+            for (int i = 1; i <= n; i++)
+            {
+                if (i > 1) Thread.Sleep(gap * 1000);
+                var r = AutoSync.MeasureThrough(Devices.Find(DataFlow.Render, s.VirtualRenderName)!, mic);
+                Log.Write($"{i}회: {r.DeltaMs:+0.000;-0.000} ms (±{r.SpreadMs:0.00}, x{r.Snr:0}) 크기 {r.LevelDb:+0.0;-0.0} dB {r.Message}");
             }
             return 0;
         }
