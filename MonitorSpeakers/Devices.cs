@@ -50,6 +50,9 @@ public static class Devices
         }
     }
 
+    /// <summary>시험용: 재생 장치를 숨기거나 다시 보이게 한다(Windows 소리 설정의 '사용 안 함'과 같음).</summary>
+    public static int SetVisible(string deviceId, bool visible) => ((IPolicyConfig)new CPolicyConfigClient()).SetEndpointVisibility(deviceId, visible);
+
     enum ERole { eConsole = 0, eMultimedia = 1, eCommunications = 2 }
 
     [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]

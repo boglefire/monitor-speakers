@@ -49,6 +49,16 @@ public sealed class Settings
     public Dictionary<string, SavedVolume> SpeakerVolumes { get; set; } = new();
     /// <summary>BufferMs에 더하는 여유(ms). 입력이 가끔 한 묶음(10ms) 늦게 오므로 6에서 시작하고, 소리가 끊기면 스스로 늘린다.</summary>
     public int AutoBufferMs { get; set; } = 6;
+    /// <summary>AutoBufferMs를 마지막으로 바꾼 때. 하루 동안 다시 늘릴 일이 없었으면 켤 때 5ms씩 줄여 지연이 늘기만 하지 않게 한다.</summary>
+    public DateTime? AutoBufferAt { get; set; }
+    public void RelaxAutoBuffer()
+    {
+        // 날짜가 없으면 v1.0.5가 한 번 끊길 때마다 늘려 놓은 값이다(최대 31).
+        int to = AutoBufferAt == null ? Math.Min(AutoBufferMs, 11) : DateTime.Now - AutoBufferAt > TimeSpan.FromDays(1) ? Math.Max(6, AutoBufferMs - 5) : AutoBufferMs;
+        if (to == AutoBufferMs && AutoBufferAt != null) return;
+        if (to != AutoBufferMs) Log.Write($"auto buffer {AutoBufferMs} -> {to} ms");
+        AutoBufferMs = to; AutoBufferAt = DateTime.Now; Save();
+    }
     /// <summary>스피커마다 Windows 출력 대기열의 기준 길이(ms). 켤 때마다 같은 기준을 써야 싱크가 달라지지 않는다.</summary>
     public Dictionary<string, double> QueueRefs { get; set; } = new();
 
@@ -57,18 +67,31 @@ public sealed class Settings
 
     public static Settings Load()
     {
-        try
+        // 원본이 깨졌으면 바로 앞에 저장한 것을 읽는다
+        foreach (var p in new[] { PathOf(), PathOf() + ".bak" })
         {
-            var p = PathOf();
-            if (File.Exists(p)) return JsonSerializer.Deserialize<Settings>(File.ReadAllText(p), Opt) ?? new Settings();
+            try
+            {
+                if (File.Exists(p) && JsonSerializer.Deserialize<Settings>(File.ReadAllText(p), Opt) is { } s) return s;
+            }
+            catch (Exception ex) { Log.Write($"settings load failed ({Path.GetFileName(p)}): {ex.Message}"); }
         }
-        catch (Exception ex) { Log.Write("settings load failed: " + ex.Message); }
         return new Settings();
     }
 
+    static readonly object SaveGate = new();
     public void Save()
     {
-        try { File.WriteAllText(PathOf(), JsonSerializer.Serialize(this, Opt)); }
+        // 임시 파일에 다 쓴 뒤 바꿔치기한다. 쓰는 도중 전원이 꺼져도 설정이 통째로 사라지지 않는다.
+        try
+        {
+            lock (SaveGate)
+            {
+                var p = PathOf(); var tmp = p + ".tmp";
+                using (var f = new FileStream(tmp, FileMode.Create)) { JsonSerializer.Serialize(f, this, Opt); f.Flush(true); }
+                if (File.Exists(p)) File.Replace(tmp, p, p + ".bak"); else File.Move(tmp, p);
+            }
+        }
         catch (Exception ex) { Log.Write("settings save failed: " + ex.Message); }
     }
 }

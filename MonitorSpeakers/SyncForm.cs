@@ -219,12 +219,15 @@ public sealed class SyncForm : Form
         autoMsg.ForeColor = Muted;
         autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중입니다. 조용히 기다려 주세요...";
         var s = app.Settings;
-        var (ok, msg) = await Task.Run(() => AutoSync.Calibrate(eng, s, mic, () => eng.Apply(s),
-            p => BeginInvoke(() => autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중: {p}"), target, cts.Token));
+        var name = mic.FriendlyName;
+        // 재는 도중 장치가 바뀌어 엔진이 새로 떠도 지금 엔진에 값이 들어가게 매번 CurrentEngine을 본다
+        var (ok, msg) = await Task.Run(() => AutoSync.Calibrate(eng, s, mic, () => app.CurrentEngine?.Apply(s),
+            p => { try { BeginInvoke(() => autoMsg.Text = $"'{name}'로 재는 중: {p}"); } catch (InvalidOperationException) { } }, target, cts.Token)); // 창이 닫혔으면 무시
         bool cancelled = cts.IsCancellationRequested;
         cts.Dispose(); cts = null;
-        btn.Text = autoTexts[btn];
         app.SaveSettings();
+        if (IsDisposed) return; // 재는 중에 창을 닫음
+        btn.Text = autoTexts[btn];
         autoMsg.ForeColor = ok ? Color.FromArgb(16, 124, 16) : cancelled ? Muted : Color.FromArgb(196, 43, 28);
         autoMsg.Text = (ok ? "✔ " : cancelled ? "■ " : "✖ ") + msg;
         busy = false; SetEditable(true);

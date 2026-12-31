@@ -183,6 +183,7 @@ public static class AutoSync
             Result r;
             try { r = Measure(eng, mic, progress, ct); }
             catch (OperationCanceledException) { return Revert("멈췄습니다."); }
+            catch (Exception ex) { Log.Write("autosync failed: " + ex); return Revert($"마이크를 쓸 수 없습니다({ex.Message}). Windows 설정의 마이크 권한과 연결을 확인해 주세요."); }
             Log.Write($"autosync {target} round {round}: ok={r.Ok} delta={r.DeltaMs:0.000}ms spread={r.SpreadMs:0.000}ms level={r.LevelDb:+0.00;-0.00}dB(±{r.LevelSpreadDb:0.00}) snr={r.Snr:0.0} sync={s.SyncMs:0.00} bal={s.BalanceDb:0.0} {r.Message}");
             if (!r.Ok) return Revert(r.Message);
             if (r.Snr < MinSnr || (matchSync && r.SpreadMs > MaxSpreadMs) || (matchLevel && r.LevelSpreadDb > MaxLevelSpreadDb))

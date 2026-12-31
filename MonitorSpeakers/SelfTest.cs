@@ -718,4 +718,51 @@ static class SelfTest
         }
         catch (Exception ex) { Log.Write("error: " + ex); return 1; }
     }
+
+    /// <summary>
+    /// 켜져 있는 앱이 상황 변화에 제대로 대응하는지 본다(소리는 내지 않음). 결과 situation.txt.
+    /// off 이름 초: 그 재생 장치를 잠깐 숨겨 모니터가 꺼진 것처럼 만들고, 기본 장치와 볼륨을 적은 뒤 되돌린다.
+    /// vol 이름 값: 그 장치의 Windows 볼륨을 바꾼다. cancelshutdown: Windows 종료를 시작했다가 취소했을 때 오는 신호를 앱에 보낸다.
+    /// </summary>
+    public static int Situation(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "situation.txt");
+        File.WriteAllText(Log.FilePath, "");
+        void State(string what)
+        {
+            var id = Devices.DefaultRenderId();
+            var all = Devices.List(DataFlow.Render);
+            Log.Write($"{what}: 기본 장치 = {all.FirstOrDefault(d => d.ID == id)?.FriendlyName}; " +
+                string.Join(", ", all.Where(d => d.FriendlyName.StartsWith("LG")).Select(d => $"{DevShort(d.FriendlyName)} {d.AudioEndpointVolume.MasterVolumeLevelScalar * 100:0}")));
+        }
+        State("처음");
+        if (args[1] == "vol") { Devices.Find(DataFlow.Render, args[2])!.AudioEndpointVolume.MasterVolumeLevelScalar = int.Parse(args[3]) / 100f; State("바꾼 뒤"); return 0; }
+        if (args[1] == "off")
+        {
+            var d = Devices.Find(DataFlow.Render, args[2])!; var id = d.ID;
+            try
+            {
+                Log.Write("숨김 결과 " + Devices.SetVisible(id, false));
+                for (int i = 0, n = int.Parse(args[3]); i < n; i += 4) { Thread.Sleep(4000); State($"숨기고 {i + 4}초"); }
+            }
+            finally { Log.Write("되돌림 결과 " + Devices.SetVisible(id, true)); }
+            Thread.Sleep(7000); State("다시 나타나고 7초");
+        }
+        else
+        {
+            var pids = System.Diagnostics.Process.GetProcessesByName("MonitorSpeakers").Where(p => p.Id != Environment.ProcessId).Select(p => (uint)p.Id).ToHashSet();
+            var hs = new List<IntPtr>();
+            EnumWindows((h, _) => { GetWindowThreadProcessId(h, out var pid); if (pids.Contains(pid)) hs.Add(h); return true; }, 0);
+            foreach (var h in hs) SendMessageTimeoutW(h, 0x11, 0, 0, 2, 5000, out _);  // WM_QUERYENDSESSION
+            Thread.Sleep(1500); State("종료 신호 뒤");
+            foreach (var h in hs) SendMessageTimeoutW(h, 0x16, 0, 0, 2, 5000, out _);  // WM_ENDSESSION, wParam 0 = 취소됨
+            Thread.Sleep(5000); State("취소 신호 뒤 5초");
+        }
+        return 0;
+    }
+    static string DevShort(string n) { int i = n.IndexOf('('); return i > 0 ? n[..i] : n; }
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
 }

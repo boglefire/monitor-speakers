@@ -413,8 +413,13 @@ public sealed class Engine : IDisposable
     {
         Source = source;
         clock = new SourceClock(source.Rate);
-        Left = Make(left, source.Rate, s.OutputLatencyMs, clock, out outL);
-        Right = Make(right, source.Rate, s.OutputLatencyMs, clock, out outR);
+        try
+        {
+            Left = Make(left, source.Rate, s.OutputLatencyMs, clock, out outL);
+            try { Right = Make(right, source.Rate, s.OutputLatencyMs, clock, out outR); }
+            catch { outL.Dispose(); throw; }
+        }
+        catch { source.Dispose(); throw; } // 정리하지 않으면 3초마다 다시 시도할 때 장치 연결이 쌓인다
         settings = s; leftId = left.ID; rightId = right.ID;
         Apply(s);
         source.Frames += OnFrames;
@@ -454,7 +459,7 @@ public sealed class Engine : IDisposable
     }
 
     readonly Settings settings; readonly string leftId, rightId;
-    double baseMs = double.NaN; int lastUnder; double raisedAt;
+    double baseMs = double.NaN; int lastUnder; double raisedAt, lastDrop = double.NegativeInfinity;
     /// <summary>저장할 값(대기열 기준값, 늘린 여유)이 바뀌었으면 true. 화면 쪽에서 저장하고 false로 돌린다.</summary>
     public volatile bool SettingsDirty;
     /// <summary>스스로 바꾼 것을 기록에 남길 문장. 소리 스레드에서 파일을 쓰지 않으려고 화면 쪽이 가져가 쓴다.</summary>
@@ -470,6 +475,7 @@ public sealed class Engine : IDisposable
         if (l <= 0 || r <= 0) // 처음 쓰는 장치. 한 번 정하면 바꾸지 않는다(바꾸면 맞춰 둔 싱크가 틀어진다)
         {
             l = Left.QueuedMs; r = Right.QueuedMs;
+            r -= Math.Round((r - l) / 10) * 10; // 재는 값이 출력 주기(10ms) 몇 개만큼 다른 것은 컴퓨터가 밀려 잘못 잰 것(실제 소리는 그대로)
             if (Math.Abs(l - r) < 1) l = r = (l + r) / 2;
             l = Math.Round(l, 2); r = Math.Round(r, 2);
             settings.QueueRefs = new(settings.QueueRefs) { [leftId] = l, [rightId] = r };
@@ -492,8 +498,10 @@ public sealed class Engine : IDisposable
         if (double.IsNaN(baseMs)) { InitQueueRefs(); SetBase(); lastUnder = u; return; }
         if (u == lastUnder || SourceClock.Now - raisedAt < 0.5) return;
         lastUnder = u; raisedAt = SourceClock.Now;
-        // 여유를 5ms 늘린다(30ms까지). 늘린 여유는 저장해 다음에도 쓴다.
-        if (settings.AutoBufferMs < 30) { settings.AutoBufferMs = Math.Min(30, settings.AutoBufferMs + 5); SettingsDirty = true; }
+        // 10분 안에 또 끊겼을 때만 여유를 5ms 늘린다(30ms까지). 어쩌다 한 번은 컴퓨터가 크게 밀린 것이라 여유를 늘려도 막지 못하고 지연만 길어진다.
+        double t = SourceClock.Now, since = t - lastDrop;
+        if (since > 5) lastDrop = t; // 5초 안에 이어진 끊김은 한 번으로 본다
+        if (since > 5 && since < 600 && settings.AutoBufferMs < 30) { settings.AutoBufferAt = DateTime.Now; settings.AutoBufferMs = Math.Min(30, settings.AutoBufferMs + 5); SettingsDirty = true; }
         SetBase();
         Notes.Enqueue($"dropout {u}: base delay {baseMs:0.0} ms, auto buffer {settings.AutoBufferMs} ms, queue L {Left.QueuedMs:0.0} R {Right.QueuedMs:0.0}, 왼쪽 {Left.UnderrunInfo} 오른쪽 {Right.UnderrunInfo}");
     }

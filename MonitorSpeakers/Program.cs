@@ -23,6 +23,7 @@ static class Program
         if (args.Length >= 2 && args[0] == "--hold") return SelfTest.Hold(args);
         if (args.Length >= 2 && args[0] == "--watch") return SelfTest.Watch(args);
         if (args.Length >= 2 && args[0] == "--glitch") return SelfTest.Glitch(args);
+        if (args.Length >= 2 && args[0] == "--situation") return SelfTest.Situation(args);
         if (args.Length >= 1 && args[0] == "--load") return SelfTest.Load(args);
         if (args.Length >= 1 && args[0] == "--list") return SelfTest.ListDevices();
 

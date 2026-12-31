@@ -47,7 +47,14 @@ public sealed class TrayApp : ApplicationContext
         Application.ApplicationExit += (_, _) => { if (s.Enabled) { /* 종료 메뉴에서 처리 */ } };
         // 끄기·재부팅·로그아웃 때 기본 장치를 왼쪽 스피커로 돌려 둔다.
         // 다음 부팅 때 이 앱이 뜨기 전(시작 프로그램은 1~2분 늦게 뜰 수 있음)에도 소리가 끊기지 않게 하려는 것.
-        Microsoft.Win32.SystemEvents.SessionEnding += (_, e) => { ending = true; Log.Write($"session ending ({e.Reason})"); StopEngine(); RestoreDefault(); };
+        Microsoft.Win32.SystemEvents.SessionEnding += (_, e) => { ending = sessionEnding = true; Log.Write($"session ending ({e.Reason})"); StopEngine(); RestoreDefault(); };
+        // 다른 프로그램이 막거나 사용자가 취소해 Windows 종료가 취소되면 다시 시작한다. 없으면 앱이 멈춘 채 남는다.
+        sessionWatch = new SessionWatch(() =>
+        {
+            if (!sessionEnding) return;
+            ending = sessionEnding = false; nextTry = DateTime.MinValue;
+            Log.Write("session end cancelled, resuming");
+        });
         Log.Write("app started");
     }
 
@@ -209,15 +216,19 @@ public sealed class TrayApp : ApplicationContext
             if (string.IsNullOrWhiteSpace(s.LeftName) || string.IsNullOrWhiteSpace(s.RightName)) { SetStatus("왼쪽·오른쪽 스피커를 설정 창에서 고르세요"); if (!askedForDevices) { askedForDevices = true; ShowSync(); } return; }
             if (leftDev == null || right == null)
             {
-                SetStatus($"{(leftDev == null ? "왼쪽" : "오른쪽")} 스피커({(leftDev == null ? s.LeftName : s.RightName)})를 찾지 못함 (꺼져 있음?)");
+                bool useOne = UseOnlyOne(leftDev ?? right, virtRender);
+                SetStatus(leftDev == null && right == null ? "두 스피커 모두 찾지 못함 (꺼져 있음?)"
+                    : $"{(leftDev == null ? "왼쪽" : "오른쪽")} 스피커({(leftDev == null ? s.LeftName : s.RightName)})를 찾지 못함 (꺼져 있음?)" + (useOne ? $" · 그동안 {(leftDev == null ? "오른쪽" : "왼쪽")}에서만 소리가 납니다" : ""));
                 return;
             }
             if (leftDev.ID == right.ID) { SetStatus("왼쪽과 오른쪽에 같은 장치가 골라져 있음"); return; }
             if (leftDev.ID == virtRender.ID || right.ID == virtRender.ID) { SetStatus("스피커로 가상 장치를 고를 수 없음"); return; }
 
+            missingSince = null;
+            s.RelaxAutoBuffer();
             var e = new Engine(new CaptureSource(virtCap, s.CaptureMs), leftDev, right, s);
+            engine = e; // Start가 실패해도 아래 catch의 StopEngine이 정리한다
             e.Start();
-            engine = e;
             ourIds = [virtRender.ID, virtCap.ID, leftDev.ID, right.ID];
             HoldSpeakerVolumes(leftDev, right);
 
@@ -240,6 +251,25 @@ public sealed class TrayApp : ApplicationContext
         }
     }
 
+    DateTime? missingSince;
+    /// <summary>
+    /// 스피커 하나만 켜져 있으면 기본 장치를 그 스피커로 돌려 소리가 끊기지 않게 한다(가상 장치에 두면 아무 데서도 안 난다).
+    /// 모니터가 차례로 켜지고 꺼지는 짧은 순간에는 바꾸지 않도록 4초 기다린다. 둘 다 돌아오면 TryStart가 가상 장치로 되돌린다.
+    /// </summary>
+    bool UseOnlyOne(MMDevice? only, MMDevice virt)
+    {
+        if (only == null) { missingSince = null; return false; }
+        missingSince ??= DateTime.Now;
+        if (DateTime.Now - missingSince < TimeSpan.FromSeconds(4)) return false;
+        var def = Devices.DefaultRenderId();
+        if (def == only.ID) return true;
+        if (def != virt.ID) return false; // 사용자가 다른 장치를 골라 둠
+        if (s.SpeakerVolumes.ContainsKey(only.ID)) { RestoreVolume(only.ID); s.Save(); }
+        Devices.SetDefault(only.ID);
+        Log.Write("one speaker missing, default device -> " + only.FriendlyName);
+        return true;
+    }
+
     /// <summary>
     /// 동작 중에는 두 스피커의 Windows 볼륨을 100(음소거 해제)으로 둔다. 전체 볼륨은 가상 장치 볼륨으로 이 앱이 조절한다.
     /// 그래야 꺼졌을 때 쓰려고 낮춰 둔 스피커 볼륨이 이 앱의 소리까지 줄이지 않는다.
@@ -251,38 +281,46 @@ public sealed class TrayApp : ApplicationContext
             bool changed = false;
             var keep = speakers.Select(d => d.ID).ToHashSet();
             foreach (var id in s.SpeakerVolumes.Keys.Where(k => !keep.Contains(k)).ToList())
-            { RestoreVolume(id); changed = true; }      // 더 이상 쓰지 않는 스피커는 바로 되돌림
+                changed |= RestoreVolume(id);      // 더 이상 쓰지 않는 스피커는 바로 되돌림
             foreach (var d in speakers)
             {
                 var v = d.AudioEndpointVolume;
-                if (!s.SpeakerVolumes.ContainsKey(d.ID))
+                float level = v.MasterVolumeLevelScalar; bool mute = v.Mute;
+                // 처음 잡을 때 원래 볼륨을 적는다. 이미 적혀 있는데 100이 아니면 동작 중에 사용자가 바꾼 것이므로 그 값으로 고쳐 적는다.
+                if (!s.SpeakerVolumes.TryGetValue(d.ID, out var old) || level < 0.999f || (mute && !old.Mute))
                 {
-                    s.SpeakerVolumes[d.ID] = new SavedVolume(v.MasterVolumeLevelScalar, v.Mute);
-                    Log.Write($"speaker volume saved: {d.FriendlyName} {v.MasterVolumeLevelScalar * 100:0}{(v.Mute ? " muted" : "")}");
+                    s.SpeakerVolumes[d.ID] = new SavedVolume(old != null && level >= 0.999f ? old.Level : level, mute);
+                    Log.Write($"speaker volume saved: {d.FriendlyName} {s.SpeakerVolumes[d.ID].Level * 100:0}{(mute ? " muted" : "")}");
                     changed = true;
                 }
+            }
+            if (changed) s.Save(); // 100으로 올리기 전에 적어 둔다. 바로 뒤에 꺼져도 원래 값을 잃지 않는다.
+            foreach (var d in speakers)
+            {
+                var v = d.AudioEndpointVolume;
                 if (v.MasterVolumeLevelScalar < 0.999f) v.MasterVolumeLevelScalar = 1f;
                 if (v.Mute) v.Mute = false;
             }
-            if (changed) s.Save();
         }
         catch (Exception ex) { Log.Write("hold volume failed: " + ex.Message); }
     }
 
-    void RestoreVolume(string id)
+    /// <summary>적어 둔 볼륨으로 되돌린다. 스피커가 꺼져 있으면 지우지 않고 남겨 다음에 되돌린다.</summary>
+    bool RestoreVolume(string id)
     {
-        if (!s.SpeakerVolumes.Remove(id, out var saved)) return;
+        if (!s.SpeakerVolumes.TryGetValue(id, out var saved)) return false;
         try
         {
             var d = Devices.List(DataFlow.Render).FirstOrDefault(x => x.ID == id);
-            if (d == null) return;
+            if (d == null) return false;
             var v = d.AudioEndpointVolume;
             // 동작 중에 사용자가 그 스피커 볼륨을 직접 바꿨다면 그 값을 존중한다.
             if (v.MasterVolumeLevelScalar >= 0.999f) v.MasterVolumeLevelScalar = saved.Level;
             if (!v.Mute) v.Mute = saved.Mute;
             Log.Write($"speaker volume restored: {d.FriendlyName} {v.MasterVolumeLevelScalar * 100:0}{(v.Mute ? " muted" : "")}");
+            return s.SpeakerVolumes.Remove(id);
         }
-        catch (Exception ex) { Log.Write("restore volume failed: " + ex.Message); }
+        catch (Exception ex) { Log.Write("restore volume failed: " + ex.Message); return false; }
     }
 
     void RestoreDefault()
@@ -294,7 +332,8 @@ public sealed class TrayApp : ApplicationContext
         }
         try
         {
-            var l = Devices.Find(DataFlow.Render, s.LeftName);
+            // 왼쪽이 꺼져 있으면 오른쪽으로라도 돌린다. 가상 장치에 두면 아무 데서도 소리가 나지 않는다.
+            var l = Devices.Find(DataFlow.Render, s.LeftName) ?? Devices.Find(DataFlow.Render, s.RightName);
             var v = Devices.Find(DataFlow.Render, s.VirtualRenderName);
             if (l != null && (v == null || Devices.DefaultRenderId() == v.ID))
             {
@@ -305,7 +344,19 @@ public sealed class TrayApp : ApplicationContext
         catch { }
     }
 
-    bool ending;
+    bool ending, sessionEnding;
+    readonly SessionWatch sessionWatch;
+    /// <summary>Windows 종료가 취소됐다는 신호(WM_ENDSESSION, wParam 0)를 받는 보이지 않는 창.</summary>
+    sealed class SessionWatch : NativeWindow
+    {
+        readonly Action cancelled;
+        public SessionWatch(Action cancelled) { this.cancelled = cancelled; CreateHandle(new CreateParams { Caption = "MonitorSpeakers.Session" }); }
+        protected override void WndProc(ref Message m)
+        {
+            base.WndProc(ref m);
+            if (m.Msg == 0x16 && m.WParam == IntPtr.Zero) cancelled();
+        }
+    }
     bool askedForDevices;
     void OnTick()
     {
@@ -384,7 +435,7 @@ public sealed class TrayApp : ApplicationContext
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { StopEngine(); icon.Dispose(); tick.Dispose(); }
+        if (disposing) { sessionWatch.DestroyHandle(); StopEngine(); icon.Dispose(); tick.Dispose(); }
         base.Dispose(disposing);
     }
 }
