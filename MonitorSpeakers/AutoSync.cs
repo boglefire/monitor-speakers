@@ -3,6 +3,9 @@ using NAudio.CoreAudioApi;
 
 namespace MonitorSpeakers;
 
+/// <summary>자동 맞추기에서 무엇을 맞출지.</summary>
+public enum AutoTarget { Both, SyncOnly, LevelOnly }
+
 /// <summary>
 /// 마이크로 두 모니터 소리의 도착 시간차를 재서 싱크를 맞춘다.
 /// 왼쪽 모니터와 오른쪽 모니터에서 번갈아 짧은 '휘익' 소리(처프)를 0.3초 간격으로 내고,
@@ -152,22 +155,26 @@ public static class AutoSync
     // 믿을 수 있는 측정의 기준. 2026-12-21~22 실제 측정에서 정상일 때 시험음/잡음 354~1437배, 흔들림 0.02~0.12ms,
     // 마이크가 치우치거나 시끄러울 때 29~75배, 0.26~9.5ms였다.
     const double MinSnr = 150, MaxSpreadMs = 0.5, MaxLevelDb = 10;
+    // 크기 측정값끼리의 차이: 정상일 때 0.1~1.7dB, 잘못된 측정에서 3.3~7.6dB였다.
+    const double MaxLevelSpreadDb = 3;
 
     /// <summary>
     /// 재고 → 적용하고 → 다시 재서 남은 차이를 확인한다(최대 4번).
     /// 2026-12-22 시험: 측정 자체는 ±0.03ms로 반복되고 싱크 변경도 그만큼 정확히 반영되지만,
     /// 두 모니터의 실제 지연 차이가 6초마다 0.04ms쯤씩 스스로 움직였다(장치 쪽, 이 앱의 버퍼는 ±0.02ms 안).
     /// 그래서 0.05ms 안으로 들어오는 것을 목표로 한 번 더 재고, 그보다 더 정밀하게는 맞추지 않는다.
+    /// 싱크만·크기만 고르면 고르지 않은 쪽은 값도 바꾸지 않고, 그쪽 측정이 나쁘다는 이유로 거부하지도 않는다.
     /// 어느 회차든 실패·멈춤·믿을 수 없는 측정이면 맞추기 전 값으로 되돌린다.
     /// </summary>
-    public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress, bool matchLevel = true, CancellationToken ct = default)
+    public static (bool ok, string msg) Calibrate(Engine eng, Settings s, MMDevice mic, Action apply, Action<string> progress, AutoTarget target = AutoTarget.Both, CancellationToken ct = default)
     {
+        bool matchSync = target != AutoTarget.LevelOnly, matchLevel = target != AutoTarget.SyncOnly;
         double before = s.SyncMs, beforeBal = s.BalanceDb;
         (bool, string) Revert(string why)
         {
             s.SyncMs = before; s.BalanceDb = beforeBal; apply();
             Log.Write("autosync reverted: " + why.Replace("\n", " "));
-            return (false, $"{why}\n맞추기 전 값으로 되돌렸습니다: 싱크 {Describe(before)}, 크기 {DescribeDb(beforeBal)}");
+            return (false, $"{why}\n맞추기 전 값으로 되돌렸습니다: " + string.Join(", ", new[] { matchSync ? $"싱크 {Describe(before)}" : null, matchLevel ? $"크기 {DescribeDb(beforeBal)}" : null }.Where(x => x != null)));
         }
         Result? last = null; bool verified = false;
         for (int round = 1; round <= 4; round++)
@@ -176,25 +183,26 @@ public static class AutoSync
             Result r;
             try { r = Measure(eng, mic, progress, ct); }
             catch (OperationCanceledException) { return Revert("멈췄습니다."); }
-            Log.Write($"autosync round {round}: ok={r.Ok} delta={r.DeltaMs:0.000}ms spread={r.SpreadMs:0.000}ms level={r.LevelDb:+0.00;-0.00}dB(±{r.LevelSpreadDb:0.00}) snr={r.Snr:0.0} sync={s.SyncMs:0.00} bal={s.BalanceDb:0.0} {r.Message}");
+            Log.Write($"autosync {target} round {round}: ok={r.Ok} delta={r.DeltaMs:0.000}ms spread={r.SpreadMs:0.000}ms level={r.LevelDb:+0.00;-0.00}dB(±{r.LevelSpreadDb:0.00}) snr={r.Snr:0.0} sync={s.SyncMs:0.00} bal={s.BalanceDb:0.0} {r.Message}");
             if (!r.Ok) return Revert(r.Message);
-            if (r.Snr < MinSnr || r.SpreadMs > MaxSpreadMs)
-                return Revert($"측정이 고르지 않아 믿을 수 없습니다(시험음이 잡음보다 {r.Snr:0}배 큼, 흔들림 {r.SpreadMs:0.00} ms). 주변을 조용히 하고 마이크를 두 스피커 가운데, 스피커 쪽을 향하게 둔 뒤 다시 해 보세요.");
+            if (r.Snr < MinSnr || (matchSync && r.SpreadMs > MaxSpreadMs) || (matchLevel && r.LevelSpreadDb > MaxLevelSpreadDb))
+                return Revert($"측정이 고르지 않아 믿을 수 없습니다(시험음이 잡음보다 {r.Snr:0}배 큼, {(matchSync ? $"시간 흔들림 {r.SpreadMs:0.00} ms" : "")}{(matchSync && matchLevel ? ", " : "")}{(matchLevel ? $"크기 흔들림 {r.LevelSpreadDb:0.0} dB" : "")}). 주변을 조용히 하고 마이크를 두 스피커 가운데, 스피커 쪽을 향하게 둔 뒤 다시 해 보세요.");
             if (matchLevel && Math.Abs(s.BalanceDb + r.LevelDb) > MaxLevelDb)
                 return Revert($"{(r.LevelDb < 0 ? "왼쪽" : "오른쪽")} 스피커가 마이크에 {Math.Abs(r.LevelDb):0.0} dB나 작게 들립니다. 마이크가 한쪽으로 치우쳤거나, 그 스피커 자체의 볼륨이 낮은지 확인해 주세요.");
             last = r;
-            bool levelOk = !matchLevel || Math.Abs(r.LevelDb) < 0.3;
-            if (Math.Abs(r.DeltaMs) < 0.05 && levelOk) { verified = true; break; }
-            s.SyncMs = Math.Round(Math.Clamp(s.SyncMs + r.DeltaMs, -200, 200), 2);
+            bool syncOk = !matchSync || Math.Abs(r.DeltaMs) < 0.05, levelOk = !matchLevel || Math.Abs(r.LevelDb) < 0.3;
+            if (syncOk && levelOk) { verified = true; break; }
+            if (matchSync) s.SyncMs = Math.Round(Math.Clamp(s.SyncMs + r.DeltaMs, -200, 200), 2);
             if (!levelOk) s.BalanceDb = Math.Round(Math.Clamp(s.BalanceDb + r.LevelDb, -12, 12), 1);
             apply();
             if (ct.WaitHandle.WaitOne(800)) return Revert("멈췄습니다.");
         }
         // verified: 마지막 측정이 이미 기준 안이라 그대로 둠. 아니면 마지막 측정 차이를 반영했고 그 뒤로는 다시 재지 않음.
         string tail = verified ? "남은 차이" : "마지막 측정 차이를 반영";
-        var msg = $"싱크 {Describe(before)} → {Describe(s.SyncMs)} ({tail} {Math.Abs(last!.DeltaMs):0.00} ms)";
-        if (matchLevel) msg += $"\n크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} ({tail} {Math.Abs(last.LevelDb):0.0} dB)";
-        return (true, msg);
+        var lines = new List<string>();
+        if (matchSync) lines.Add($"싱크 {Describe(before)} → {Describe(s.SyncMs)} ({tail} {Math.Abs(last!.DeltaMs):0.00} ms)");
+        if (matchLevel) lines.Add($"크기 {DescribeDb(beforeBal)} → {DescribeDb(s.BalanceDb)} ({tail} {Math.Abs(last!.LevelDb):0.0} dB)");
+        return (true, string.Join("\n", lines));
     }
 
 

@@ -257,13 +257,16 @@ static class SelfTest
         {
             var s = Settings.Load();
             if (args.Length > 1) s.SyncMs = double.Parse(args[1]);
+            var target = args.Length > 2 ? Enum.Parse<AutoTarget>(args[2], true) : AutoTarget.Both;
+            if (args.Length > 3) s.BalanceDb = double.Parse(args[3]);
             var mic = AutoSync.DefaultMic() ?? throw new Exception("마이크 없음");
             Log.Write($"마이크: {mic.FriendlyName}, 시작 싱크 {s.SyncMs:0.00}");
             var gen = new GeneratorSource { Level = 0 };
             using var eng = new Engine(gen, Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
-            eng.Start(); Thread.Sleep(800);
-            var (ok, msg) = AutoSync.Calibrate(eng, s, mic, () => eng.Apply(s), m => Log.Write(m));
-            Log.Write($"결과 ok={ok}: {msg}");
+            void Apply() { eng.Apply(s); eng.Left.Gain = s.LeftTrim; eng.Right.Gain = s.RightTrim; }
+            Apply(); eng.Start(); Thread.Sleep(2500);
+            var (ok, msg) = AutoSync.Calibrate(eng, s, mic, Apply, m => Log.Write(m), target);
+            Log.Write($"결과 {target} ok={ok} 싱크 {s.SyncMs:0.00} 크기 {s.BalanceDb:0.0}: {msg}");
             // 한 번 더 재서 반복성 확인
             var r = AutoSync.Measure(eng, mic);
             Log.Write($"확인 측정: ok={r.Ok} 남은 차이 {r.DeltaMs:0.000} ms, 흔들림 {r.SpreadMs:0.000} ms, SNR {r.Snr:0}");
@@ -656,6 +659,61 @@ static class SelfTest
                 var r = AutoSync.MeasureThrough(Devices.Find(DataFlow.Render, s.VirtualRenderName)!, mic);
                 Log.Write($"{i}회: {r.DeltaMs:+0.000;-0.000} ms (±{r.SpreadMs:0.00}, x{r.Snr:0}) 크기 {r.LevelDb:+0.0;-0.0} dB {r.Message}");
             }
+            return 0;
+        }
+        catch (Exception ex) { Log.Write("error: " + ex); return 1; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("avrt.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint index);
+    [System.Runtime.InteropServices.DllImport("avrt.dll")] static extern bool AvSetMmThreadPriority(IntPtr h, int priority);
+    static void Burst(int ms)
+    {
+        ms = Math.Min(ms, 150);
+        var go = new ManualResetEventSlim(); 
+        var ths = Enumerable.Range(0, Environment.ProcessorCount).Select(_ => new Thread(() =>
+        {
+            uint idx = 0; var h = AvSetMmThreadCharacteristicsW("Pro Audio", ref idx);
+            if (h != IntPtr.Zero) AvSetMmThreadPriority(h, 2);
+            go.Wait(); var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { }
+        }) { IsBackground = true }).ToList();
+        ths.ForEach(t => t.Start()); Thread.Sleep(100); go.Set(); ths.ForEach(t => t.Join());
+    }
+
+    /// <summary>
+    /// 한쪽 출력이 끊긴 뒤에도 좌우 시간차가 그대로인지 마이크로 잰다(앱은 꺼 둔다). 인자: 멈출 시간들(ms, 쉼표로).
+    /// 숫자는 왼쪽 출력 스레드만 멈추고, b를 앞에 붙이면(b60) 모든 CPU를 소리 등급으로 그만큼 붙잡아 Windows 소리 처리까지 밀리게 한다.
+    /// 결과 glitch.txt.
+    /// </summary>
+    public static int Glitch(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "glitch.txt");
+        File.WriteAllText(Log.FilePath, "");
+        try
+        {
+            var s = Settings.Load(); var mic = AutoSync.DefaultMic()!;
+            using var eng = new Engine(new CaptureSource(Devices.Find(DataFlow.Capture, s.VirtualCaptureName)!, s.CaptureMs), Devices.Find(DataFlow.Render, s.LeftName)!, Devices.Find(DataFlow.Render, s.RightName)!, s);
+            eng.Left.Gain = s.LeftTrim; eng.Right.Gain = s.RightTrim;
+            eng.Start(); Thread.Sleep(2500);
+            void M(string what)
+            {
+                var r = AutoSync.Measure(eng, mic);
+                Log.Write($"{what}: 마이크 {r.DeltaMs:+0.00;-0.00} ms (±{r.SpreadMs:0.00}, x{r.Snr:0}) 크기 {r.LevelDb:+0.0;-0.0}, 잰 대기열 L {eng.Left.QueuedMs:0.0} R {eng.Right.QueuedMs:0.0}, 바로잡은 횟수 {eng.Left.HardCorrections}/{eng.Right.HardCorrections}, 끊김 {eng.Left.Underruns}/{eng.Right.Underruns} {r.Message}");
+            }
+            M("처음");
+            foreach (var a in args[1].Split(','))
+            {
+                if (a[0] == 'u') // 좌우 대기열이 서로 달라질 때까지(최대 n번) 짧게 붙잡는다
+                {
+                    var rnd = new Random(); int k = 0, n = int.Parse(a[1..]);
+                    double D() => eng.Left.QueuedMs - eng.Right.QueuedMs;
+                    double d0 = D();
+                    while (k < n && Math.Abs(D() - d0) < 5) { Burst(rnd.Next(8, 60)); Thread.Sleep(900); k++; }
+                    Thread.Sleep(1000); M($"{k}번 붙잡아 대기열 차이 {d0:0.0} → {D():0.0}");
+                }
+                else if (a[0] == 'b') { Burst(int.Parse(a[1..])); Thread.Sleep(1500); M($"CPU 전체 {a[1..]} ms 붙잡은 뒤"); }
+                else { eng.Left.StallMs = int.Parse(a); Thread.Sleep(1500); M($"왼쪽 {a} ms 멈춘 뒤"); }
+            }
+            while (eng.Notes.TryDequeue(out var note)) Log.Write("  " + note);
             return 0;
         }
         catch (Exception ex) { Log.Write("error: " + ex); return 1; }

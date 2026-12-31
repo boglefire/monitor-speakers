@@ -17,9 +17,10 @@ public sealed class SyncForm : Form
     readonly RadioButton wide, same;
     readonly TrackBar bar;
     readonly NumericUpDown num;
-    readonly Button autoBtn;
+    readonly Button autoBtn, syncOnlyBtn, levelOnlyBtn;
+    readonly Dictionary<Button, string> autoTexts = [];
+    const string StopText = "■ 멈추기", StoppingText = "멈추는 중";
     CancellationTokenSource? cts;
-    const string AutoText = "마이크로 싱크·크기 자동 맞추기";
     readonly CheckBox autostart;
     readonly Button clickBtn;
     bool clickOn;
@@ -107,17 +108,18 @@ public sealed class SyncForm : Form
             d => SetBalance(app.Settings.BalanceDb + d), () => SetBalance(0)));
 
         // ── 자동 맞추기
-        autoBtn = new Button { Text = AutoText, AutoSize = true, Padding = new Padding(12, 4, 12, 4), BackColor = Accent, ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Anchor = AnchorStyles.None, Margin = new Padding(0, 0, 8, 0) };
-        autoBtn.FlatAppearance.BorderSize = 0;
-        autoBtn.Click += async (_, _) => { if (busy) { cts?.Cancel(); autoBtn.Text = "멈추는 중..."; autoBtn.Enabled = false; } else await RunAuto(); };
-        clickBtn = new Button { AutoSize = true, Padding = new Padding(10, 4, 10, 4), Anchor = AnchorStyles.None, Margin = new Padding(0) };
+        root.Controls.Add(Header("마이크로 자동 맞추기"));
+        autoBtn = AutoButton("싱크와 크기 함께", AutoTarget.Both, "두 스피커의 시간차와 소리 크기를 모두 맞춥니다.");
+        autoBtn.BackColor = Accent; autoBtn.ForeColor = Color.White; autoBtn.FlatStyle = FlatStyle.Flat; autoBtn.FlatAppearance.BorderSize = 0;
+        syncOnlyBtn = AutoButton("싱크만", AutoTarget.SyncOnly, "시간차만 맞추고 소리 크기는 그대로 둡니다.");
+        levelOnlyBtn = AutoButton("크기만", AutoTarget.LevelOnly, "소리 크기만 맞추고 싱크는 그대로 둡니다.");
+        clickBtn = new Button { AutoSize = true, Padding = new Padding(10, 4, 10, 4), MinimumSize = new Size(0, 40), Anchor = AnchorStyles.None, Margin = new Padding(0) };
         clickBtn.Click += (_, _) => SetClick(!clickOn);
         SetClick(false);
-        foreach (var b in new Control[] { autoBtn, clickBtn }) b.MinimumSize = new Size(0, 40);
-        var actions = Line(autoBtn, clickBtn);
-        actions.Anchor = AnchorStyles.None; actions.Margin = new Padding(0, 18, 0, 0);
+        var actions = Line(autoBtn, syncOnlyBtn, levelOnlyBtn, clickBtn);
+        actions.Anchor = AnchorStyles.None; actions.Margin = new Padding(0, 4, 0, 0);
         root.Controls.Add(actions);
-        autoMsg = Small("앉는 자리 가운데에 마이크를 두고 누르세요. 약 15초 동안 '휘익' 소리가 나며, 싱크와 두 스피커의 소리 크기를 함께 맞춥니다.");
+        autoMsg = Small("앉는 자리 가운데에 마이크를 두고 누르세요. '휘익' 소리가 최대 25초 납니다.\n'싱크만'·'크기만'은 다른 쪽 값을 바꾸지 않습니다.");
         autoMsg.MaximumSize = new Size(640, 0);
         autoMsg.Margin = new Padding(0, 8, 0, 0);
         root.Controls.Add(autoMsg);
@@ -155,7 +157,7 @@ public sealed class SyncForm : Form
         Controls.Add(root);
         AcceptButton = close; CancelButton = close;
         Refresh2();
-        Shown += (_, _) => { FitRows(); autoBtn.MinimumSize = autoBtn.Size; };
+        Shown += (_, _) => { FitRows(); foreach (var b in autoTexts.Keys) FixWidth(b); };
         t.Tick += (_, _) => Refresh2();
         t.Start();
         FormClosing += (_, _) => { cts?.Cancel(); SetClick(false); t.Stop(); };
@@ -183,7 +185,28 @@ public sealed class SyncForm : Form
         Refresh2();
     }
 
-    async Task RunAuto()
+    /// <summary>자동 맞추기 단추. 재는 동안에는 누른 단추가 '멈추기'로 바뀐다.</summary>
+    Button AutoButton(string text, AutoTarget target, string tip)
+    {
+        var b = new Button { Text = text, AutoSize = true, Padding = new Padding(12, 4, 12, 4), MinimumSize = new Size(0, 40), Anchor = AnchorStyles.None, Margin = new Padding(0, 0, 8, 0) };
+        autoTexts[b] = text; tips.SetToolTip(b, tip);
+        b.Click += async (_, _) =>
+        {
+            if (busy) { cts?.Cancel(); b.Text = StoppingText; b.Enabled = false; }
+            else await RunAuto(b, target);
+        };
+        return b;
+    }
+
+    /// <summary>재는 동안 글자가 바뀌어도 단추와 창의 너비가 흔들리지 않게, 가장 긴 글자에 맞춰 둔다.</summary>
+    void FixWidth(Button b)
+    {
+        int w = b.Width;
+        foreach (var text in new[] { StopText, StoppingText, autoTexts[b] }) { b.Text = text; w = Math.Max(w, b.GetPreferredSize(Size.Empty).Width); }
+        b.MinimumSize = new Size(w, b.Height);
+    }
+
+    async Task RunAuto(Button btn, AutoTarget target)
     {
         var eng = app.CurrentEngine;
         var mic = AutoSync.DefaultMic();
@@ -191,16 +214,16 @@ public sealed class SyncForm : Form
         if (mic == null) { autoMsg.Text = "마이크를 찾지 못했습니다."; return; }
         busy = true; SetEditable(false);
         cts = new CancellationTokenSource();
-        autoBtn.Enabled = true; autoBtn.Text = "■  멈추기";
+        btn.Enabled = true; btn.Text = StopText;
         SetClick(false);
         autoMsg.ForeColor = Muted;
         autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중입니다. 조용히 기다려 주세요...";
         var s = app.Settings;
         var (ok, msg) = await Task.Run(() => AutoSync.Calibrate(eng, s, mic, () => eng.Apply(s),
-            p => BeginInvoke(() => autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중: {p}"), true, cts.Token));
+            p => BeginInvoke(() => autoMsg.Text = $"'{mic.FriendlyName}'로 재는 중: {p}"), target, cts.Token));
         bool cancelled = cts.IsCancellationRequested;
         cts.Dispose(); cts = null;
-        autoBtn.Text = AutoText;
+        btn.Text = autoTexts[btn];
         app.SaveSettings();
         autoMsg.ForeColor = ok ? Color.FromArgb(16, 124, 16) : cancelled ? Muted : Color.FromArgb(196, 43, 28);
         autoMsg.Text = (ok ? "✔ " : cancelled ? "■ " : "✖ ") + msg;
@@ -210,7 +233,7 @@ public sealed class SyncForm : Form
 
     void SetEditable(bool on)
     {
-        foreach (Control c in new Control[] { autoBtn, bar, num, balBar, balNum, leftDev, rightDev, virtRender, virtCapture }) c.Enabled = on;
+        foreach (Control c in new Control[] { autoBtn, syncOnlyBtn, levelOnlyBtn, bar, num, balBar, balNum, leftDev, rightDev, virtRender, virtCapture }) c.Enabled = on;
     }
 
     void Refresh2()
