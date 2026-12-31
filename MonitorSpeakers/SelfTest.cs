@@ -653,6 +653,7 @@ static class SelfTest
         {
             var s = Settings.Load(); int n = int.Parse(args[1]), gap = args.Length > 2 ? int.Parse(args[2]) : 60;
             var mic = AutoSync.DefaultMic()!;
+            if (args.Length > 3) { Directory.CreateDirectory(args[3]); AutoSync.DumpDir = args[3]; }
             for (int i = 1; i <= n; i++)
             {
                 if (i > 1) Thread.Sleep(gap * 1000);
@@ -765,4 +766,17 @@ static class SelfTest
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
+
+    /// <summary>폴더에 저장한 마이크 녹음을 지금 방식으로 다시 분석한다. 결과 analyze.txt.</summary>
+    public static int AnalyzeDir(string[] args)
+    {
+        Log.FilePath = Path.Combine(AppContext.BaseDirectory, "analyze.txt");
+        File.WriteAllText(Log.FilePath, "");
+        foreach (var f in Directory.GetFiles(args[1], "*.f32").Order())
+        {
+            var sw = Stopwatch.StartNew(); var r = AutoSync.AnalyzeFile(f);
+            Log.Write($"{Path.GetFileName(f)}: ok={r.Ok} {r.DeltaMs:+0.000;-0.000} ms (±{r.SpreadMs:0.00}, {r.Pairs}/6, x{r.Snr:0}) 크기 {r.LevelDb:+0.0;-0.0} (±{r.LevelSpreadDb:0.0}) {sw.ElapsedMilliseconds}ms {r.Message}");
+        }
+        return 0;
+    }
 }
